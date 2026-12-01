@@ -91,6 +91,13 @@ class PTFlash
     // trivial solution with all equilibrium ratios at one.
     static constexpr Scalar substitutionTolerance = 1e-10;
     static constexpr Scalar trivialSolutionTolerance = 1e-5;
+    // A GDEM promotion fits the last three substitution steps with two
+    // dominant eigenvalues. Below this sine of the angle between the two
+    // older steps the fit keeps only one eigenvalue.
+    static constexpr Scalar gdemCollinearityTolerance = 1e-8;
+    // A promotion extrapolates by 1/((1 - lambda_1)(1 - lambda_2)); at or
+    // below this denominator the fitted iteration does not converge.
+    static constexpr Scalar gdemDenominatorFloor = 1e-10;
 
 public:
     /*!
@@ -221,6 +228,19 @@ protected:
     {
         Dune::FieldMatrix<Scalar, numFlashUnknowns, numFlashUnknowns> jacobian;
         JacobianState state;
+    };
+
+    //! A GDEM promotion of successive substitution, see gdemPromotion_().
+    template <class Vector>
+    struct GdemPromotion
+    {
+        //! The promoted change of \f$\ln K\f$ from the newest iterate.
+        Vector log_k_step;
+        //! The fitted coefficients \f$\mu_1\f$ and \f$\mu_2\f$.
+        Scalar mu1;
+        Scalar mu2;
+        //! Whether the fit kept only one dominant eigenvalue (\f$\mu_2 = 0\f$).
+        bool single_eigenvalue;
     };
 
     //! A scalar flash result, with the composition Jacobian when Newton
@@ -1544,6 +1564,91 @@ protected:
         }
         fluid_state.setLvalue(liquid_fraction);
     } //end updateDerivativesSinglePhase
+
+    /*!
+     * \brief The GDEM promotion of three consecutive substitution steps.
+     *
+     * Near a phase boundary or the critical point successive substitution
+     * converges slowly, because the linearised map of
+     * \f$u = \ln K\f$ has one or two eigenvalues close to one. The general
+     * dominant eigenvalue method (Crowe and Nishio, AIChE J. 21(3), 1975)
+     * fits those two eigenvalues to the last three steps
+     * \f$\Delta u^{(n)} = u^{(n+1)} - u^{(n)}\f$ of unpromoted substitution,
+     *
+     * \f[ \Delta u^{(n)} + \mu_1 \Delta u^{(n-1)} + \mu_2 \Delta u^{(n-2)} \approx 0, \f]
+     *
+     * in the least-squares sense, and then sums the remaining steps of the
+     * fitted iteration (Michelsen, Fluid Phase Equilib. 9, 1982; Whitson and
+     * Brulé, Phase Behavior, 2000, Eqs. 4.49 and 4.50):
+     *
+     * \f[ u^{(n+1)} = u^{(n)} + \frac{\Delta u^{(n)} - \mu_2 \Delta u^{(n-1)}}
+     *                                {1 + \mu_1 + \mu_2}. \f]
+     *
+     * The denominator is \f$(1 - \lambda_1)(1 - \lambda_2)\f$, for the
+     * eigenvalues \f$\lambda\f$ that solve
+     * \f$\lambda^2 + \mu_1 \lambda + \mu_2 = 0\f$. With one eigenvalue,
+     * \f$\mu_2 = 0\f$, the promotion is Aitken's \f$\delta^2\f$ extrapolation.
+     *
+     * The fit factorises the two older steps by Gram-Schmidt rather than
+     * solving the normal equations of Eq. 4.50, whose determinant loses all
+     * accuracy when the steps are nearly parallel, the round-off problem
+     * Whitson and Brulé attribute to Zick. When they are
+     * parallel to within gdemCollinearityTolerance, only one eigenvalue is
+     * fitted.
+     *
+     * \param du0 The newest step \f$\Delta u^{(n)}\f$.
+     * \param du1 The step before it, \f$\Delta u^{(n-1)}\f$.
+     * \param du2 The oldest step, \f$\Delta u^{(n-2)}\f$.
+     *
+     * \return The promotion, or nothing when the older steps vanish, the
+     *         fitted iteration does not converge
+     *         (\f$1 + \mu_1 + \mu_2 \le\f$ gdemDenominatorFloor), or the
+     *         promoted step is not finite.
+     */
+    template <class Vector>
+    static std::optional<GdemPromotion<Vector>>
+    gdemPromotion_(const Vector& du0, const Vector& du1, const Vector& du2)
+    {
+        // [du1 du2] = [q1 q2] [r11 r12; 0 r22]
+        const Scalar r11 = du1.two_norm();
+        if (!(r11 > 0.) || !std::isfinite(r11)) {
+            return std::nullopt;
+        }
+        Vector q1 = du1;
+        q1 /= r11;
+        const Scalar r12 = q1.dot(du2);
+        Vector q2 = du2;
+        q2.axpy(-r12, q1);
+        const Scalar r22 = q2.two_norm();
+        const Scalar c1 = q1.dot(du0);
+
+        // Minimise |du0 + mu1 du1 + mu2 du2|, so R mu = -Q^T du0.
+        Scalar mu1 = 0.;
+        Scalar mu2 = 0.;
+        const bool single_eigenvalue = !(r22 > gdemCollinearityTolerance * du2.two_norm());
+        if (single_eigenvalue) {
+            mu1 = -c1 / r11;
+        } else {
+            q2 /= r22;
+            const Scalar c2 = q2.dot(du0);
+            mu2 = -c2 / r22;
+            mu1 = -(c1 + r12 * mu2) / r11;
+        }
+
+        const Scalar denominator = 1. + mu1 + mu2;
+        if (!(denominator > gdemDenominatorFloor)) {
+            return std::nullopt;
+        }
+        Vector log_k_step = du0;
+        log_k_step.axpy(-mu2, du1);
+        log_k_step /= denominator;
+        for (const auto& step : log_k_step) {
+            if (!std::isfinite(step)) {
+                return std::nullopt;
+            }
+        }
+        return GdemPromotion<Vector>{log_k_step, mu1, mu2, single_eigenvalue};
+    }
 
     /*!
      * \brief Successive substitution for the two-phase compositions.
