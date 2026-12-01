@@ -976,6 +976,106 @@ protected:
             && trivialSolutionMeasure_(equilibrium_ratios) < trivialSolutionTolerance;
     }
 
+    using ComponentScalarVector = Dune::FieldVector<Scalar, numComponents>;
+    using ComponentScalarMatrix = Dune::FieldMatrix<Scalar, numComponents, numComponents>;
+
+    //! The logarithmic fugacity coefficients of one phase and their
+    //! derivatives in the phase mole numbers.
+    struct LnFugacityCoefficients
+    {
+        //! \f$\ln \phi_i\f$.
+        ComponentScalarVector value;
+        //! \f$\hat\Phi_{ij} = \partial \ln \phi_i / \partial n_j\f$ for one mole of phase.
+        ComponentScalarMatrix mole_derivative;
+    };
+
+    /*!
+     * \brief \f$\ln \phi_i\f$ of one phase and its derivatives in the phase
+     *        mole numbers, at the phase's pressure and composition.
+     *
+     * Automatic differentiation in the mole fractions gives
+     * \f$g_{ij} = \partial \ln \phi_i / \partial x_j\f$, all \f$x_j\f$ taken as
+     * independent. With \f$x = n / N\f$, the derivative in the mole numbers of
+     * one mole of phase (\f$N = 1\f$) is
+     *
+     * \f[ \hat\Phi_{ij} = \frac{\partial \ln \phi_i}{\partial n_j}
+     *   = g_{ij} - \sum_k x_k g_{ik}. \f]
+     *
+     * This requires that the equation of state does not renormalise the mole
+     * fractions it is given, which holds for CubicEOS. The volume shift
+     * multiplies \f$\phi_i\f$ by a factor that does not depend on composition,
+     * so it does not change \f$\hat\Phi\f$. \f$\hat\Phi\f$ is the Hessian of
+     * the reduced residual Gibbs energy and so is symmetric; the result is
+     * symmetrised to remove round-off. For a phase of \f$N\f$ moles the
+     * derivatives are \f$\hat\Phi / N\f$.
+     */
+    template <class FlashFluidState>
+    static LnFugacityCoefficients lnFugacityCoefficients_(const FlashFluidState& fluid_state,
+                                                          const unsigned phaseIdx,
+                                                          const unsigned eosRegionIdx)
+    {
+        using CompositionEval = DenseAd::Evaluation<Scalar, numComponents>;
+        CompositionalFluidState<CompositionEval, FluidSystem> composition_state;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            for (unsigned misciblePhaseIdx = 0; misciblePhaseIdx < numMisciblePhases;
+                 ++misciblePhaseIdx) {
+                const Scalar mole_fraction
+                    = Opm::getValue(fluid_state.moleFraction(misciblePhaseIdx, compIdx));
+                // Only the mole fractions of the requested phase are variables.
+                composition_state.setMoleFraction(misciblePhaseIdx,
+                                                  compIdx,
+                                                  misciblePhaseIdx == phaseIdx
+                                                      ? CompositionEval(mole_fraction, compIdx)
+                                                      : CompositionEval(mole_fraction));
+            }
+        }
+        for (unsigned misciblePhaseIdx = 0; misciblePhaseIdx < numMisciblePhases;
+             ++misciblePhaseIdx) {
+            composition_state.setPressure(
+                misciblePhaseIdx, Opm::getValue(fluid_state.pressure(misciblePhaseIdx)));
+        }
+        composition_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
+
+        using ParamCache = typename FluidSystem::template ParameterCache<CompositionEval>;
+        ParamCache param_cache(eosRegionIdx);
+        param_cache.updatePhase(composition_state, phaseIdx);
+
+        LnFugacityCoefficients result;
+        ComponentScalarMatrix mole_fraction_derivative;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const CompositionEval ln_fugacity_coefficient = log(FluidSystem::fugacityCoefficient(
+                composition_state, param_cache, phaseIdx, compIdx));
+            result.value[compIdx] = ln_fugacity_coefficient.value();
+            for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                mole_fraction_derivative[compIdx][compJIdx]
+                    = ln_fugacity_coefficient.derivative(compJIdx);
+            }
+        }
+
+        // Project the mole-fraction derivatives onto the mole numbers.
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            Scalar composition_weighted = 0.;
+            for (unsigned compKIdx = 0; compKIdx < numComponents; ++compKIdx) {
+                composition_weighted += Opm::getValue(fluid_state.moleFraction(phaseIdx, compKIdx))
+                    * mole_fraction_derivative[compIdx][compKIdx];
+            }
+            for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                result.mole_derivative[compIdx][compJIdx]
+                    = mole_fraction_derivative[compIdx][compJIdx] - composition_weighted;
+            }
+        }
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            for (unsigned compJIdx = compIdx + 1; compJIdx < numComponents; ++compJIdx) {
+                const Scalar symmetric = 0.5
+                    * (result.mole_derivative[compIdx][compJIdx]
+                       + result.mole_derivative[compJIdx][compIdx]);
+                result.mole_derivative[compIdx][compJIdx] = symmetric;
+                result.mole_derivative[compJIdx][compIdx] = symmetric;
+            }
+        }
+        return result;
+    }
+
     /*!
      * \brief Newton's method for the two-phase compositions.
      *
