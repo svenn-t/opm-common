@@ -98,6 +98,10 @@ class PTFlash
     // A promotion extrapolates by 1/((1 - lambda_1)(1 - lambda_2)); at or
     // below this denominator the fitted iteration does not converge.
     static constexpr Scalar gdemDenominatorFloor = 1e-10;
+    // Unpromoted substitution steps before each GDEM promotion (Michelsen
+    // uses five). The promotion amplifies what the two-eigenvalue fit misses
+    // by 1/(1 + mu1 + mu2), so the other eigenvalues must have decayed first.
+    static constexpr int gdemSubstitutionsPerPromotion = 5;
 
 public:
     /*!
@@ -858,26 +862,26 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug("Calculate composition using Successive Substitution.");
             }
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
+            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, false, flash_tolerance, eosRegionIdx, verbosity);
             break;
 
         case PTFlashMethod::Gdem:
             if (verbosity >= 1) {
                 OpmLog::debug("Calculate composition using GDEM-promoted successive substitution.");
             }
-            // TODO(GDEM): enable the promotion once successive substitution supports it.
             converged = successiveSubstitutionComposition_(K_scalar,
                                                            L_scalar,
                                                            fluid_state_scalar,
                                                            z_scalar,
-                                                           false,
+                                                           /*run_newton_afterwards=*/false,
+                                                           /*gdem_promotion=*/true,
                                                            flash_tolerance,
                                                            eosRegionIdx,
                                                            verbosity);
             break;
 
         case PTFlashMethod::SsiNewton:
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
+            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, false, flash_tolerance, eosRegionIdx, verbosity);
             if (!converged && at_endpoint()) {
                 if (verbosity >= 1) {
                     OpmLog::debug("Successive substitution is still at a Rachford-Rice "
@@ -887,6 +891,7 @@ protected:
                                                                L_scalar,
                                                                fluid_state_scalar,
                                                                z_scalar,
+                                                               false,
                                                                false,
                                                                flash_tolerance,
                                                                eosRegionIdx,
@@ -909,7 +914,7 @@ protected:
                             "Newton did not finish the composition update ({}); "
                             "switching back to successive substitution.", error.what()));
                     }
-                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
+                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, false, flash_tolerance, eosRegionIdx, verbosity);
                 };
                 try {
                     newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
@@ -1667,6 +1672,17 @@ protected:
      * \f$K_i = \phi_i^L p^L / (\phi_i^V p^V)\f$ directly and require the
      * relative K update to converge. An intermediate endpoint is not a
      * single-phase result: subsequent updates can recover an interior split.
+     *
+     * With \p gdem_promotion, every gdemSubstitutionsPerPromotion unpromoted
+     * steps at interior splits are followed by a GDEM promotion of the last
+     * three, see gdemPromotion_(). A promotion is taken only when it gives
+     * finite ratios away from the trivial solution, with an interior
+     * Rachford-Rice split. It is kept only when the substitution residual
+     * at the promoted ratios is no larger than at the ratios it was
+     * promoted from; otherwise the iteration resumes from the unpromoted
+     * step, at the cost of one evaluation of the equation of state. Each
+     * evaluation counts as an iteration. An endpoint restarts the count of
+     * unpromoted steps.
      */
     template <class FlashFluidState, class ComponentVector>
     static bool successiveSubstitutionComposition_(ComponentVector& K,
@@ -1674,10 +1690,27 @@ protected:
                                                    FlashFluidState& fluid_state,
                                                    const ComponentVector& z,
                                                    const bool run_newton_afterwards,
+                                                   const bool gdem_promotion,
                                                    const Scalar flash_tolerance,
                                                    const unsigned eosRegionIdx,
                                                    const int verbosity)
     {
+        using FieldType = typename ComponentVector::field_type;
+        // The last three unpromoted steps in ln K, newest first, and how many
+        // consecutive ones were taken at interior splits since the last
+        // promotion or endpoint.
+        std::array<ComponentVector, 3> gdem_steps;
+        int gdem_substitutions = 0;
+        // While a promotion awaits its residual: the unpromoted step and
+        // the residual it is checked against.
+        struct UnpromotedStep
+        {
+            ComponentVector K;
+            FieldType L;
+            FieldType residual_norm;
+        };
+        std::optional<UnpromotedStep> unpromoted;
+
         // Limit conditioning passes before Newton; standalone substitution runs longer.
         const int max_iterations = run_newton_afterwards ? 5 : 100;
 
@@ -1779,11 +1812,13 @@ protected:
                         vapour_composition[compIdx]
                             = fluid_state.moleFraction(gasPhaseIdx, compIdx);
                     }
-                    OpmLog::debug(fmt::format("Solution converged to the following result :\n"
+                    OpmLog::debug(fmt::format("Solution converged after {} iterations to the "
+                                              "following result :\n"
                                               "x = [{}]\n"
                                               "y = [{}]\n"
                                               "K = [{}]\n"
                                               "L = {}",
+                                              iteration + 1,
                                               fmt::join(liquid_composition, " "),
                                               fmt::join(vapour_composition, " "),
                                               fmt::join(K, " "),
@@ -1793,6 +1828,26 @@ protected:
             }
             //  If convergence is not met, K is updated in a successive substitution manner
             else {
+                if (unpromoted) {
+                    // These are promoted ratios: keep them only if they
+                    // did not increase the residual.
+                    const FieldType residual_norm = substitution_residual.two_norm();
+                    const bool keep = residual_norm <= unpromoted->residual_norm;
+                    if (verbosity >= 2) {
+                        OpmLog::debug(fmt::format("GDEM promotion {}: residual {:.5e}, "
+                                                  "{:.5e} before it",
+                                                  keep ? "kept" : "undone",
+                                                  residual_norm,
+                                                  unpromoted->residual_norm));
+                    }
+                    if (!keep) {
+                        K = unpromoted->K;
+                        L = unpromoted->L;
+                        unpromoted.reset();
+                        continue;
+                    }
+                    unpromoted.reset();
+                }
                 // Accept the new K only with its phase split, so a rejected
                 // iterate leaves the last consistent K and L for the caller.
                 try {
@@ -1804,6 +1859,78 @@ protected:
                                             iteration,
                                             error.what());
                     break;
+                }
+                if (gdem_promotion) {
+                    if (at_endpoint) {
+                        gdem_substitutions = 0;
+                    } else {
+                        gdem_steps[2] = gdem_steps[1];
+                        gdem_steps[1] = gdem_steps[0];
+                        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                            gdem_steps[0][compIdx] = std::log(next_K[compIdx] / K[compIdx]);
+                        }
+                        ++gdem_substitutions;
+                    }
+                }
+                const bool promote = gdem_promotion && !at_endpoint && L > 0 && L < 1
+                    && gdem_substitutions >= std::max(3, gdemSubstitutionsPerPromotion);
+                if (promote) {
+                    // The last step went from K; promote from there.
+                    const auto promotion
+                        = gdemPromotion_(gdem_steps[0], gdem_steps[1], gdem_steps[2]);
+                    ComponentVector promoted_K;
+                    FieldType promoted_L = 0;
+                    std::string refusal;
+                    if (!promotion) {
+                        refusal = "the fitted iteration does not converge";
+                    } else {
+                        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                            promoted_K[compIdx]
+                                = K[compIdx] * std::exp(promotion->log_k_step[compIdx]);
+                        }
+                        // trivialSolutionMeasure_() is infinite for ratios
+                        // that are not finite and positive.
+                        const Scalar trivial_measure = trivialSolutionMeasure_(promoted_K);
+                        if (!std::isfinite(trivial_measure)) {
+                            refusal = "the promoted ratios are not finite and positive";
+                        } else if (trivial_measure < trivialSolutionTolerance) {
+                            refusal = "the promoted ratios are near the trivial solution";
+                        } else {
+                            try {
+                                promoted_L = RachfordRice::solve(promoted_K, z, 0);
+                                if (!(promoted_L > 0 && promoted_L < 1)) {
+                                    refusal = "the promoted split is at a Rachford-Rice endpoint";
+                                }
+                            }
+                            catch (const NumericalProblem& error) {
+                                refusal = fmt::format("Rachford-Rice rejects the promoted "
+                                                      "ratios: {}",
+                                                      error.what());
+                            }
+                        }
+                    }
+                    if (verbosity >= 2) {
+                        if (refusal.empty()) {
+                            OpmLog::debug(fmt::format(
+                                "GDEM promotion after iteration {}: mu1 = {:.5e}, "
+                                "mu2 = {:.5e}{}, extrapolation 1/(1 + mu1 + mu2) = {:.5e}",
+                                iteration,
+                                promotion->mu1,
+                                promotion->mu2,
+                                promotion->single_eigenvalue ? " (one eigenvalue)" : "",
+                                1. / (1. + promotion->mu1 + promotion->mu2)));
+                        } else {
+                            OpmLog::debug(fmt::format(
+                                "No GDEM promotion after iteration {}: {}", iteration, refusal));
+                        }
+                    }
+                    if (refusal.empty()) {
+                        unpromoted = UnpromotedStep{next_K, L, substitution_residual.two_norm()};
+                        K = promoted_K;
+                        L = promoted_L;
+                        gdem_substitutions = 0;
+                        continue;
+                    }
                 }
                 K = next_K;
             }
