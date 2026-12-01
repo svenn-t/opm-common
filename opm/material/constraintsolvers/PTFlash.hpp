@@ -36,6 +36,7 @@
 #include <opm/material/fluidstates/CompositionalFluidState.hpp>
 #include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/densead/Math.hpp>
+#include <opm/material/common/LDLSolve.hpp>
 #include <opm/material/common/MathToolbox.hpp>
 #include <opm/material/common/Valgrind.hpp>
 #include <opm/material/Constants.hpp>
@@ -797,7 +798,8 @@ protected:
     /*!
      * \brief The two-phase compositions by the requested method.
      *
-     * \return The composition Jacobian when Newton finished the solve.
+     * \return The composition Jacobian when the (x, y, L) Newton method
+     *         finished the solve; Michelsen's method returns none.
      */
     template <class FluidState, class ComponentVector>
     static auto flash_2ph(const ComponentVector& z_scalar,
@@ -821,16 +823,30 @@ protected:
         // split to refine from it. Use substitution to grow or reject the
         // absent trial phase before accepting the split.
         const auto at_endpoint = [&L_scalar] { return L_scalar == 0 || L_scalar == 1; };
-        const auto composition_method = (at_endpoint() && flash_2p_method == PTFlashMethod::Newton)
-            ? PTFlashMethod::Ssi
-            : flash_2p_method;
+        const bool is_pure_newton = flash_2p_method == PTFlashMethod::Newton
+            || flash_2p_method == PTFlashMethod::Michelsen;
+        const auto composition_method
+            = (at_endpoint() && is_pure_newton) ? PTFlashMethod::Ssi : flash_2p_method;
+        // Michelsen's method returns no composition Jacobian; the derivative
+        // pass then assembles it, as after substitution.
+        const auto run_newton = [&](const bool use_michelsen) {
+            if (use_michelsen) {
+                michelsenNewtonComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar,
+                                            flash_tolerance, eosRegionIdx, verbosity);
+            } else {
+                newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
+                                                     z_scalar, flash_tolerance, eosRegionIdx,
+                                                     verbosity);
+            }
+        };
         switch (composition_method) {
         case PTFlashMethod::Newton:
+        case PTFlashMethod::Michelsen:
             if (verbosity >= 1) {
-                OpmLog::debug("Calculate composition using Newton.");
+                OpmLog::debug(fmt::format("Calculate composition using {}.",
+                                          ptFlashMethodToString(composition_method)));
             }
-            newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar,
-                                                 flash_tolerance, eosRegionIdx, verbosity);
+            run_newton(composition_method == PTFlashMethod::Michelsen);
             converged = true;
             break;
 
@@ -842,6 +858,7 @@ protected:
             break;
 
         case PTFlashMethod::SsiNewton:
+        case PTFlashMethod::SsiMichelsen:
             converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
             if (!converged && at_endpoint()) {
                 if (verbosity >= 1) {
@@ -877,9 +894,7 @@ protected:
                     converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
                 };
                 try {
-                    newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
-                                                         z_scalar, flash_tolerance, eosRegionIdx,
-                                                         verbosity);
+                    run_newton(composition_method == PTFlashMethod::SsiMichelsen);
                     converged = true;
                 }
                 catch (const NumericalProblem& error) {
@@ -1074,6 +1089,222 @@ protected:
             }
         }
         return result;
+    }
+
+    //! Iteration limit of michelsenNewtonComposition_().
+    static constexpr int michelsenMaxIterations = 50;
+
+    //! The linear system of one iteration of michelsenNewtonComposition_().
+    struct MichelsenSystem
+    {
+        //! \f$e_i = \ln f_i^V - \ln f_i^L\f$.
+        ComponentScalarVector residual;
+        //! The symmetric matrix \f$B\f$ of the Jacobian \f$J = B A^{-1}\f$.
+        ComponentScalarMatrix matrix;
+        //! \f$a_i = z_i / (x_i y_i)\f$, so that \f$A = \mathrm{diag}(a) - \mathbf 1 \mathbf 1^T\f$.
+        ComponentScalarVector diagonal;
+        //! Whether a component is in the feed; the others keep \f$K_i = 1\f$.
+        std::array<bool, numComponents> active;
+    };
+
+    /*!
+     * \brief The residual and the matrices of Michelsen's Newton method at
+     *        the phase compositions in \p fluid_state.
+     *
+     * With the feed split into \f$L\f$ moles of liquid and \f$V = 1 - L\f$
+     * moles of vapour, the residual is the difference of the logarithmic
+     * fugacities, each phase at its own pressure,
+     *
+     * \f[ e_i = \ln \frac{y_i \phi_i^V p^V}{x_i \phi_i^L p^L}, \f]
+     *
+     * and its Jacobian in \f$\ln K\f$ is \f$J = B A^{-1}\f$ with
+     *
+     * \f[ B_{ij} = \frac{z_i}{x_i y_i} \delta_{ij} - 1
+     *     + L \hat\Phi^V_{ij} + V \hat\Phi^L_{ij}, \qquad
+     *     A_{ij} = \frac{z_i}{x_i y_i} \delta_{ij} - 1, \f]
+     *
+     * where \f$\hat\Phi\f$ are the derivatives of lnFugacityCoefficients_()
+     * for one mole of phase. Whitson and Brulé (2000, Eq. 4.57) write the last
+     * term as \f$\frac{n_V n_L}{n_V + n_L}\f$ times the derivatives in the
+     * actual phase mole numbers, \f$\hat\Phi^V / V\f$ and \f$\hat\Phi^L / L\f$.
+     * \f$B\f$ is \f$L V\f$ times the Hessian of the Gibbs energy in the liquid
+     * mole numbers, and so symmetric. The fixed pressure ratio does not enter
+     * \f$J\f$.
+     *
+     * A component absent from the feed has \f$x_i = y_i = 0\f$; it gets
+     * \f$e_i = 0\f$, a unit row and column in \f$B\f$, and \f$a_i = 1\f$, so
+     * that the system keeps its size and the step leaves it alone.
+     *
+     * \pre The compositions in \p fluid_state are those computeLiquidVapor_()
+     *      gives for \p L, at an interior Rachford-Rice root.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static MichelsenSystem assembleMichelsen_(const Scalar L,
+                                              const FlashFluidState& fluid_state,
+                                              const ComponentVector& z,
+                                              const unsigned eosRegionIdx)
+    {
+        const auto liquid = lnFugacityCoefficients_(fluid_state, oilPhaseIdx, eosRegionIdx);
+        const auto vapour = lnFugacityCoefficients_(fluid_state, gasPhaseIdx, eosRegionIdx);
+        const Scalar ln_pressure_ratio
+            = std::log(Opm::getValue(fluid_state.pressure(gasPhaseIdx))
+                       / Opm::getValue(fluid_state.pressure(oilPhaseIdx)));
+
+        MichelsenSystem system;
+        system.matrix = 0.;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            system.active[compIdx] = Opm::getValue(z[compIdx]) > 0.;
+            if (!system.active[compIdx]) {
+                system.residual[compIdx] = 0.;
+                system.diagonal[compIdx] = 1.;
+                continue;
+            }
+            const Scalar x = Opm::getValue(fluid_state.moleFraction(oilPhaseIdx, compIdx));
+            const Scalar y = Opm::getValue(fluid_state.moleFraction(gasPhaseIdx, compIdx));
+            system.residual[compIdx] = std::log(y / x) + vapour.value[compIdx]
+                - liquid.value[compIdx] + ln_pressure_ratio;
+            system.diagonal[compIdx] = Opm::getValue(z[compIdx]) / (x * y);
+        }
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!system.active[compIdx]) {
+                system.matrix[compIdx][compIdx] = 1.;
+                continue;
+            }
+            for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                if (!system.active[compJIdx]) {
+                    continue;
+                }
+                system.matrix[compIdx][compJIdx] = -1.
+                    + L * vapour.mole_derivative[compIdx][compJIdx]
+                    + (1 - L) * liquid.mole_derivative[compIdx][compJIdx];
+            }
+            system.matrix[compIdx][compIdx] += system.diagonal[compIdx];
+        }
+        return system;
+    }
+
+    /*!
+     * \brief Michelsen's Newton method for the two-phase compositions, in the
+     *        logarithms of the equilibrium ratios.
+     *
+     * Following Michelsen (1982) as given by Whitson and Brulé (2000,
+     * Eqs. 4.52-4.60), each iteration solves the Rachford-Rice equation for
+     * \f$L\f$ at the current \f$K\f$, computes the phase compositions,
+     * assembles \f$e\f$ and \f$B\f$ with assembleMichelsen_(), and stops when
+     * \f$\|e\|_2\f$ is below \p tolerance. Otherwise the Newton step
+     * \f$J \beta = -e\f$ with \f$J = B A^{-1}\f$ is
+     *
+     * \f[ \beta = \Delta \ln K = -A B^{-1} e, \f]
+     *
+     * with \f$B^{-1} e\f$ from an \f$L D L^T\f$ factorisation, and \f$A\f$
+     * applied as \f$(A w)_i = a_i w_i - \sum_j w_j\f$, so it is never inverted.
+     *
+     * The method throws instead of steering an iterate back: when \f$L\f$
+     * leaves \f$(0, 1)\f$ (there \f$L V \le 0\f$ and \f$B\f$ is no Hessian, so
+     * a negative flash is left to substitution), when the phases coincide,
+     * when \f$B\f$ is not positive definite, and when it does not converge.
+     * The caller's \p K and \p L change only on convergence, so a fallback
+     * can restart from them.
+     *
+     * \return The number of Newton steps taken.
+     * \throws NumericalProblem when the method fails.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static int michelsenNewtonComposition_(ComponentVector& K,
+                                           typename FlashFluidState::ValueType& L,
+                                           FlashFluidState& fluid_state,
+                                           const ComponentVector& z,
+                                           const Scalar tolerance,
+                                           const unsigned eosRegionIdx,
+                                           const int verbosity)
+    {
+        ComponentVector trial_K = K;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!(Opm::getValue(z[compIdx]) > 0.)) {
+                trial_K[compIdx] = 1.;
+            }
+        }
+        if (verbosity == 2 || verbosity == 4) {
+            OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}", "Iteration", "Norm2(step)", "Norm2(Residual)"));
+        }
+
+        Scalar step_norm = 0.;
+        for (int iteration = 0; iteration <= michelsenMaxIterations; ++iteration) {
+            const Scalar trial_L = Opm::getValue(RachfordRice::solve(trial_K, z, 0));
+            if (!(trial_L > 0. && trial_L < 1.)) {
+                OPM_THROW_NOLOG(NumericalProblem,
+                                fmt::format("Michelsen's Newton method left the two-phase "
+                                            "region with L = {} at iteration {}",
+                                            trial_L,
+                                            iteration));
+            }
+            typename FlashFluidState::ValueType composition_L = trial_L;
+            computeLiquidVapor_(fluid_state, composition_L, trial_K, z);
+            if (phasesCoincide_(fluid_state)) {
+                OPM_THROW_NOLOG(NumericalProblem,
+                                fmt::format("Michelsen's Newton method reached coincident "
+                                            "phases at iteration {}",
+                                            iteration));
+            }
+
+            const auto system = assembleMichelsen_(trial_L, fluid_state, z, eosRegionIdx);
+            const Scalar residual_norm = system.residual.two_norm();
+            if (verbosity == 2 || verbosity == 4) {
+                OpmLog::debug(fmt::format("{:>10}{:>16.6e}{:>16.6e}", iteration, step_norm, residual_norm));
+            }
+            if (!std::isfinite(residual_norm)) {
+                OPM_THROW_NOLOG(NumericalProblem,
+                                fmt::format("Michelsen's Newton method has a non-finite "
+                                            "residual at iteration {}",
+                                            iteration));
+            }
+            if (residual_norm < tolerance) {
+                if (!phaseCompositionsArePhysical_(fluid_state)) {
+                    OPM_THROW_NOLOG(NumericalProblem,
+                                    fmt::format("Michelsen's Newton method converged to a "
+                                                "non-physical composition with L = {}",
+                                                trial_L));
+                }
+                K = trial_K;
+                L = trial_L;
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    fluid_state.setKvalue(compIdx, K[compIdx]);
+                }
+                fluid_state.setLvalue(L);
+                return iteration;
+            }
+            if (iteration == michelsenMaxIterations) {
+                break;
+            }
+
+            ComponentScalarVector solution;
+            if (!LDLSolve(system.matrix, solution, system.residual)) {
+                OPM_THROW_NOLOG(NumericalProblem,
+                                fmt::format("Michelsen's Newton method met a matrix B that is "
+                                            "not positive definite at iteration {} with L = {}",
+                                            iteration,
+                                            trial_L));
+            }
+            Scalar solution_sum = 0.;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (system.active[compIdx]) {
+                    solution_sum += solution[compIdx];
+                }
+            }
+            ComponentScalarVector step(0.);
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (system.active[compIdx]) {
+                    step[compIdx]
+                        = -(system.diagonal[compIdx] * solution[compIdx] - solution_sum);
+                    trial_K[compIdx] *= std::exp(step[compIdx]);
+                }
+            }
+            step_norm = step.two_norm();
+        }
+        OPM_THROW_NOLOG(NumericalProblem,
+                        fmt::format("Michelsen's Newton method did not converge within {} "
+                                    "iterations",
+                                    michelsenMaxIterations));
     }
 
     /*!

@@ -479,7 +479,7 @@ struct FlashCase {
     double pressure;                           // [Pa], both phases
     double temperature;                        // [K]
     std::array<double, numComponents> z;       // overall mole fractions
-    PTFlashMethod method = PTFlashMethod::Ssi; // Ssi / Newton / SsiNewton
+    PTFlashMethod method = PTFlashMethod::Ssi; // Ssi / Newton / SsiNewton / Michelsen / SsiMichelsen
     Opm::CompositionalConfig::EOSType eos_type = Opm::CompositionalConfig::EOSType::PR;
     double tolerance = 1.e-8;                  // PTFlash convergence tolerance on the
                                                // fugacity-ratio residual (equal-fugacity mismatch)

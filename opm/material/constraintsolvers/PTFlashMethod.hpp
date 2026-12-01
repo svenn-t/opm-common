@@ -45,6 +45,11 @@ enum class PTFlashMethod {
     //! A few substitution steps to condition the Newton start, falling back
     //! to substitution should Newton fail.
     SsiNewton,
+    //! Michelsen's Newton method in the logarithms of the equilibrium ratios.
+    Michelsen,
+    //! A few substitution steps to condition the start of Michelsen's Newton
+    //! method, falling back to substitution should it fail.
+    SsiMichelsen,
 };
 
 //! \brief The name the two-phase flash method is selected by on the command line.
@@ -58,6 +63,10 @@ ptFlashMethodToString(PTFlashMethod method)
         return "newton";
     case PTFlashMethod::SsiNewton:
         return "ssi+newton";
+    case PTFlashMethod::Michelsen:
+        return "michelsen";
+    case PTFlashMethod::SsiMichelsen:
+        return "ssi+michelsen";
     }
 
     throw std::invalid_argument("Unknown PTFlashMethod");
@@ -76,9 +85,16 @@ ptFlashMethodFromString(std::string_view str)
     if (str == "ssi+newton") {
         return PTFlashMethod::SsiNewton;
     }
+    if (str == "michelsen") {
+        return PTFlashMethod::Michelsen;
+    }
+    if (str == "ssi+michelsen") {
+        return PTFlashMethod::SsiMichelsen;
+    }
 
     throw std::invalid_argument("Unknown two phase flash method " + std::string {str}
-                                + " is specified. Available options are: ssi, newton, ssi+newton");
+                                + " is specified. Available options are: ssi, newton, ssi+newton, "
+                                  "michelsen, ssi+michelsen");
 }
 
 inline std::ostream&

@@ -105,7 +105,9 @@ std::vector<PTFlashMethod> test_methods
 {
     PTFlashMethod::Newton,
     PTFlashMethod::Ssi,
-    PTFlashMethod::SsiNewton
+    PTFlashMethod::SsiNewton,
+    PTFlashMethod::Michelsen,
+    PTFlashMethod::SsiMichelsen
 };
 std::vector<EOSType> test_eos_types {EOSType::PR, EOSType::PRCORR, EOSType::SRK, EOSType::RK};
 

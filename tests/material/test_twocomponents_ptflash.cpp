@@ -253,12 +253,14 @@ BOOST_AUTO_TEST_CASE(TwoPhaseInvariantsF1)
     checkTwoPhaseInvariants<FluidSystemF1>(outcome.state, testCase.z);
 }
 
-// ssi / newton / ssi+newton converge to the same solution
+// All methods converge to the same solution
 BOOST_AUTO_TEST_CASE(MethodParityF1)
 {
     const std::vector<Opm::PTFlashMethod> methods {Opm::PTFlashMethod::Ssi,
                                                    Opm::PTFlashMethod::Newton,
-                                                   Opm::PTFlashMethod::SsiNewton};
+                                                   Opm::PTFlashMethod::SsiNewton,
+                                                   Opm::PTFlashMethod::Michelsen,
+                                                   Opm::PTFlashMethod::SsiMichelsen};
 
     std::vector<FlashResult<numComponentsF1>> results;
     for (const auto& method : methods) {

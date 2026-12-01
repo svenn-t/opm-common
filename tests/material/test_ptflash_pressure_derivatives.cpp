@@ -243,8 +243,9 @@ void checkDerivatives(const Scalar gasPressure,
 }
 
 // ssi+newton ends with a Newton solve, whose Jacobian the derivative pass
-// reuses; ssi leaves the derivative pass to assemble it.
-constexpr std::array methods{PTFlashMethod::Ssi, PTFlashMethod::SsiNewton};
+// reuses; ssi and ssi+michelsen leave the derivative pass to assemble it.
+constexpr std::array methods{PTFlashMethod::Ssi, PTFlashMethod::SsiNewton,
+                             PTFlashMethod::SsiMichelsen};
 
 } // anonymous namespace
 

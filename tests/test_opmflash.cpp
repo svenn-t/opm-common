@@ -449,7 +449,8 @@ BOOST_AUTO_TEST_CASE(Refusals)
     checkRefused(halfAndHalf({"-P", "50", "-T", "300", "--eos", "XYZ"}),
                  "--eos expects PR, PRCORR, SRK or RK");
     checkRefused(halfAndHalf({"-P", "50", "-T", "300", "--flash-two-phase-method", "xyz"}),
-                 "--flash-two-phase-method expects ssi, newton or ssi+newton");
+                 "--flash-two-phase-method expects ssi, newton, ssi+newton, "
+                 "michelsen or ssi+michelsen");
     checkRefused(halfAndHalf({"-P", "50", "-T", "300K"}), "-T expects a number, got '300K'");
     // the enthalpies are zero at 298.15 K, outside a fit from 300 K
     checkRefused(halfAndHalf({"-P", "50", "-T", "350", "--cp", "C1=20:0.05:0:0:300:600"}),
