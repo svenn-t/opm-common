@@ -841,6 +841,21 @@ protected:
             converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
             break;
 
+        case PTFlashMethod::Gdem:
+            if (verbosity >= 1) {
+                OpmLog::debug("Calculate composition using GDEM-promoted successive substitution.");
+            }
+            // TODO(GDEM): enable the promotion once successive substitution supports it.
+            converged = successiveSubstitutionComposition_(K_scalar,
+                                                           L_scalar,
+                                                           fluid_state_scalar,
+                                                           z_scalar,
+                                                           false,
+                                                           flash_tolerance,
+                                                           eosRegionIdx,
+                                                           verbosity);
+            break;
+
         case PTFlashMethod::SsiNewton:
             converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
             if (!converged && at_endpoint()) {

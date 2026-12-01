@@ -388,8 +388,8 @@ inline PTFlashMethod methodFromName(std::string_view s)
         return ptFlashMethodFromString(lower(s));
     }
     catch (const std::invalid_argument&) {
-        throw std::runtime_error("--flash-two-phase-method expects ssi, newton or ssi+newton, "
-                                 "got '" + std::string(s) + "'");
+        throw std::runtime_error("--flash-two-phase-method expects ssi, newton, ssi+newton "
+                                 "or gdem, got '" + std::string(s) + "'");
     }
 }
 
@@ -1589,7 +1589,7 @@ inline void printUsage(std::ostream& out)
         "(built-in components: 250 to 600 K).\n"
         "\n"
         "the isothermal flash, with the options of flow_comp:\n"
-        "  --flash-two-phase-method  ssi | newton | ssi+newton          [ssi+newton]\n"
+        "  --flash-two-phase-method  ssi | newton | ssi+newton | gdem   [ssi+newton]\n"
         "  --flash-tolerance         tolerance                                [1e-8]\n"
         "  --flash-verbosity         0..5                                        [0]\n"
         "\n"
