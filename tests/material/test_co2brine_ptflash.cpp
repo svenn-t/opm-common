@@ -72,7 +72,8 @@ std::vector<PTFlashMethod> test_methods
 {
     PTFlashMethod::Newton,
     PTFlashMethod::Ssi,
-    PTFlashMethod::SsiNewton
+    PTFlashMethod::SsiNewton,
+    PTFlashMethod::Gdem
 };
 
 #if BOOST_VERSION / 100000 == 1 && BOOST_VERSION / 100 % 1000 > 66

@@ -34,6 +34,10 @@
  *        iterations with two real eigenvalues, a complex pair and one
  *        eigenvalue (Aitken), that further eigenvalues only reduce the
  *        gain, and that a fit which does not converge is not promoted.
+ *
+ *        On a near-critical CO2, methane and decane feed, where plain
+ *        successive substitution does not converge within its iteration
+ *        limit, the gdem flash method converges to the split of ssi+newton.
  */
 #include "config.h"
 
@@ -41,11 +45,16 @@
 #include <boost/test/unit_test.hpp>
 
 #include <opm/material/constraintsolvers/PTFlash.hpp>
+#include <opm/material/constraintsolvers/PTFlashMethod.hpp>
+#include <opm/material/fluidstates/CompositionalFluidState.hpp>
 #include <opm/material/fluidsystems/GenericOilGasWaterFluidSystem.hpp>
+
+#include <opm/common/Exceptions.hpp>
 
 #include <dune/common/fmatrix.hh>
 #include <dune/common/fvector.hh>
 
+#include <array>
 #include <cmath>
 
 namespace {
@@ -257,4 +266,95 @@ BOOST_AUTO_TEST_CASE(ComponentsWithoutStepsStayPut)
     const auto promotion = ExposedPtFlash::gdemPromotion_(h.du0, h.du1, h.du2);
     BOOST_REQUIRE(promotion.has_value());
     BOOST_CHECK_EQUAL(promotion->log_k_step[2], 0.0);
+}
+
+namespace {
+
+using ScalarFluidState = Opm::CompositionalFluidState<Scalar, FluidSystem>;
+using Flash = Opm::PTFlash<Scalar, FluidSystem>;
+constexpr int numComponents = FluidSystem::numComponents;
+constexpr auto oilPhaseIdx = FluidSystem::oilPhaseIdx;
+constexpr auto gasPhaseIdx = FluidSystem::gasPhaseIdx;
+
+// CO2, methane and decane with the data of the simple compositional decks.
+void addCo2MethaneDecane()
+{
+    using CompParam = typename FluidSystem::ComponentParam;
+    FluidSystem::init();
+    FluidSystem::addComponent(CompParam{"CO2", 44.0, 304.128, 73.773e5, 0.09412, 0.22394});
+    FluidSystem::addComponent(CompParam{"C1", 16.04, 190.564, 45.992e5, 0.09863, 0.01142});
+    FluidSystem::addComponent(CompParam{"C10", 142.28, 617.7, 21.03e5, 0.6098, 0.4884});
+}
+
+// A cold start: no previous split, Wilson ratios.
+ScalarFluidState coldStart(const Scalar pressure,
+                           const Scalar temperature,
+                           const std::array<Scalar, numComponents>& z)
+{
+    ScalarFluidState fs;
+    fs.setTemperature(temperature);
+    fs.setPressure(oilPhaseIdx, pressure);
+    fs.setPressure(gasPhaseIdx, pressure);
+    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+        fs.setMoleFraction(compIdx, z[compIdx]);
+        fs.setKvalue(compIdx, fs.wilsonK_(compIdx, /*eosRegionIdx=*/0));
+    }
+    fs.setLvalue(-1.0);
+    return fs;
+}
+
+} // anonymous namespace
+
+// Close to the critical point of this feed the substitution steps shrink by
+// a factor close to one; plain substitution needs more than its 100
+// iterations, and GDEM promotion gets there in a few tens.
+BOOST_AUTO_TEST_CASE(GdemConvergesWhereSubstitutionStalls)
+{
+    addCo2MethaneDecane();
+    constexpr Scalar pressure = 220e5;
+    constexpr Scalar temperature = 350.0;
+    constexpr std::array<Scalar, numComponents> z = {0.4, 0.5, 0.1};
+    constexpr Scalar flashTolerance = 1e-8;
+    constexpr Scalar parityTolerance = 1e-6;
+
+    {
+        auto fs = coldStart(pressure, temperature, z);
+        BOOST_CHECK_THROW(Flash::flash_solve_scalar(
+                              fs, Opm::PTFlashMethod::Ssi, flashTolerance, /*eosRegionIdx=*/0),
+                          Opm::NumericalProblem);
+    }
+
+    auto reference = coldStart(pressure, temperature, z);
+    BOOST_REQUIRE(!Flash::flash_solve_scalar(
+        reference, Opm::PTFlashMethod::SsiNewton, flashTolerance, /*eosRegionIdx=*/0));
+
+    auto fs = coldStart(pressure, temperature, z);
+    bool singlePhase = true;
+    BOOST_REQUIRE_NO_THROW(singlePhase = Flash::flash_solve_scalar(
+                               fs, Opm::PTFlashMethod::Gdem, flashTolerance, /*eosRegionIdx=*/0));
+    BOOST_REQUIRE(!singlePhase);
+
+    const Scalar L = fs.L();
+    BOOST_CHECK(L > 0.0 && L < 1.0);
+    BOOST_CHECK_SMALL(L - reference.L(), parityTolerance);
+    Scalar sumX = 0.0;
+    Scalar sumY = 0.0;
+    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+        BOOST_TEST_CONTEXT("component " << compIdx)
+        {
+            const Scalar x = fs.moleFraction(oilPhaseIdx, compIdx);
+            const Scalar y = fs.moleFraction(gasPhaseIdx, compIdx);
+            sumX += x;
+            sumY += y;
+            BOOST_CHECK_SMALL(x - reference.moleFraction(oilPhaseIdx, compIdx), parityTolerance);
+            BOOST_CHECK_SMALL(y - reference.moleFraction(gasPhaseIdx, compIdx), parityTolerance);
+            // Mass balance and equal fugacities, from the stored coefficients.
+            BOOST_CHECK_SMALL(L * x + (1.0 - L) * y - z[compIdx], 1e-10);
+            const Scalar fugacityRatio = x * fs.fugacityCoefficient(oilPhaseIdx, compIdx)
+                / (y * fs.fugacityCoefficient(gasPhaseIdx, compIdx));
+            BOOST_CHECK_SMALL(fugacityRatio - 1.0, 10 * flashTolerance);
+        }
+    }
+    BOOST_CHECK_SMALL(sumX - 1.0, 1e-12);
+    BOOST_CHECK_SMALL(sumY - 1.0, 1e-12);
 }

@@ -246,7 +246,7 @@ BOOST_GLOBAL_FIXTURE(Fixture);
 BOOST_AUTO_TEST_CASE(ReusedJacobianGivesTheSameDerivatives)
 {
     using enum PTFlashMethod;
-    for (const auto method : {Newton, SsiNewton, Ssi}) {
+    for (const auto method : {Newton, SsiNewton, Ssi, Gdem}) {
         int twoPhaseFlashes = 0;
         int reused = 0;
         for (const auto& z : compositions) {
@@ -297,7 +297,7 @@ BOOST_AUTO_TEST_CASE(ReusedJacobianGivesTheSameDerivatives)
                            << ": " << twoPhaseFlashes << " two-phase flashes, " << reused
                            << " with a reused Jacobian");
         BOOST_CHECK(twoPhaseFlashes > 0);
-        if (method == PTFlashMethod::Ssi) {
+        if (method == PTFlashMethod::Ssi || method == PTFlashMethod::Gdem) {
             // Substitution assembles no Jacobian to reuse.
             BOOST_CHECK_EQUAL(reused, 0);
         } else {

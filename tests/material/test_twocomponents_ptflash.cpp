@@ -219,7 +219,9 @@ BOOST_AUTO_TEST_CASE(SinglePhaseVaporF1)
 BOOST_AUTO_TEST_CASE(LeanFeedSingleVapourF1)
 {
     const std::array<double, numComponentsF1> leanZ = {0.1, 0.9};
-    for (const auto method : {Opm::PTFlashMethod::Ssi, Opm::PTFlashMethod::SsiNewton}) {
+    for (const auto method : {Opm::PTFlashMethod::Ssi,
+                              Opm::PTFlashMethod::SsiNewton,
+                              Opm::PTFlashMethod::Gdem}) {
         std::vector<double> failed;
         for (double T = 447.; T <= 549.; T += 1.) {
             FlashCase<numComponentsF1> testCase{"lean feed F1", 1e5, T, leanZ};
@@ -253,12 +255,13 @@ BOOST_AUTO_TEST_CASE(TwoPhaseInvariantsF1)
     checkTwoPhaseInvariants<FluidSystemF1>(outcome.state, testCase.z);
 }
 
-// ssi / newton / ssi+newton converge to the same solution
+// ssi / newton / ssi+newton / gdem converge to the same solution
 BOOST_AUTO_TEST_CASE(MethodParityF1)
 {
     const std::vector<Opm::PTFlashMethod> methods {Opm::PTFlashMethod::Ssi,
                                                    Opm::PTFlashMethod::Newton,
-                                                   Opm::PTFlashMethod::SsiNewton};
+                                                   Opm::PTFlashMethod::SsiNewton,
+                                                   Opm::PTFlashMethod::Gdem};
 
     std::vector<FlashResult<numComponentsF1>> results;
     for (const auto& method : methods) {
@@ -288,11 +291,14 @@ BOOST_AUTO_TEST_CASE(MethodParityF1)
 // differ little: at 395 bar and 320 K the vapour-like trial phase grows to a
 // mole-number sum of only 1 + 6e-6, but the split, about half liquid, has
 // the lower Gibbs energy. Successive substitution alone does not converge
-// the split this close to the critical point; the Newton methods do.
+// the split this close to the critical point; the Newton methods and GDEM
+// promotion of the substitution do.
 BOOST_AUTO_TEST_CASE(NearCriticalFeedSplitsF1)
 {
     constexpr std::array<double, 2> methaneRichZ = {0.9, 0.1};
-    for (const auto method : {Opm::PTFlashMethod::Newton, Opm::PTFlashMethod::SsiNewton}) {
+    for (const auto method : {Opm::PTFlashMethod::Newton,
+                              Opm::PTFlashMethod::SsiNewton,
+                              Opm::PTFlashMethod::Gdem}) {
         FlashCase<numComponentsF1> testCase{"near-critical feed F1", 395e5, 320., methaneRichZ};
         testCase.method = method;
         testCase.expected = ExpectedPhase::two_phase;

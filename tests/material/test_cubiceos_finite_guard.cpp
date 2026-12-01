@@ -591,8 +591,10 @@ BOOST_AUTO_TEST_CASE(CubicRootsThreeRootsAtAcosDomainBoundary)
 // The supercritical feed is a single vapour under every flash method.
 BOOST_AUTO_TEST_CASE(SupercriticalStateIsSingleVapour)
 {
-    for (const auto method :
-         {PTFlashMethod::Newton, PTFlashMethod::Ssi, PTFlashMethod::SsiNewton}) {
+    for (const auto method : {PTFlashMethod::Newton,
+                              PTFlashMethod::Ssi,
+                              PTFlashMethod::SsiNewton,
+                              PTFlashMethod::Gdem}) {
         BOOST_TEST_CONTEXT("method " << Opm::ptFlashMethodToString(method))
         {
             auto fs = makeState(100e5, 400.0);
@@ -608,11 +610,12 @@ BOOST_AUTO_TEST_CASE(SupercriticalStateIsSingleVapour)
     }
 }
 
-// an ordinary state keeps flashing under both methods — the guard costs
+// an ordinary state keeps flashing under the substitution methods — the guard costs
 // nothing where nothing goes wrong
 BOOST_AUTO_TEST_CASE(BenignStateUnaffected)
 {
-    for (const auto method : {PTFlashMethod::Ssi, PTFlashMethod::SsiNewton}) {
+    for (const auto method :
+         {PTFlashMethod::Ssi, PTFlashMethod::SsiNewton, PTFlashMethod::Gdem}) {
         auto fs = makeState(100e5, 300.0);
         BOOST_CHECK_NO_THROW(PtFlash::solve(fs, method, 1e-8, /*eosRegionIdx=*/0));
     }
