@@ -78,6 +78,12 @@ public:
     using Base::computeLiquidVapor_;
     using Base::lnFugacityCoefficients_;
     using Base::michelsenNewtonComposition_;
+    using Base::HandoverReason;
+    using Base::substitutionHandover_;
+    using Base::substitutionHandoverCap;
+    using Base::substitutionMaxRemaining;
+    using Base::substitutionMinIterations;
+    using Base::substitutionSlowRatio;
 };
 
 // Methane, propane and eicosane from their pure-component data.
@@ -667,4 +673,176 @@ BOOST_AUTO_TEST_CASE(NearTrivialStartsAreSafe)
     // Both safeguards were exercised.
     BOOST_CHECK_GT(substitutionSteps, 0);
     BOOST_CHECK_GT(shortenedSteps, 0);
+}
+
+// The rule of the adaptive handover, in terms of its constants so that it
+// holds for any tuning of them.
+BOOST_AUTO_TEST_CASE(SubstitutionHandoverRule)
+{
+    using Reason = ExposedPtFlash::HandoverReason;
+    constexpr Scalar tolerance = 1e-8;
+    const int minimum = ExposedPtFlash::substitutionMinIterations;
+    const int iteration = minimum + 1;
+    const int interior = minimum + 1;
+    const Scalar slow = ExposedPtFlash::substitutionSlowRatio;
+    const Scalar maxRemaining = ExposedPtFlash::substitutionMaxRemaining;
+    const auto rule = [&](int it, int in, Scalar previous, Scalar residual) {
+        return ExposedPtFlash::substitutionHandover_(it, in, previous, residual, tolerance);
+    };
+
+    // A stalling rate hands over, but not before the minimum interior iterations,
+    // and not across an endpoint iterate.
+    BOOST_CHECK(rule(iteration, interior, 1e-2, slow * 1e-2) == Reason::Stalling);
+    BOOST_CHECK(rule(iteration, minimum, 1e-2, slow * 1e-2) == Reason::None);
+    BOOST_CHECK(rule(iteration, interior, -1., slow * 1e-2) == Reason::None);
+    BOOST_CHECK(rule(iteration, interior, 1e-2, -1.) == Reason::None);
+
+    // A converging rate hands over when it predicts more remaining iterations
+    // than allowed: r = tol / q^n predicts n.
+    const Scalar ratio = slow / 2;
+    const auto residualPredicting = [&](Scalar n) { return tolerance / std::pow(ratio, n); };
+    BOOST_CHECK(rule(iteration, interior, residualPredicting(maxRemaining + 1) / ratio,
+                     residualPredicting(maxRemaining + 1))
+                == Reason::TooManyRemaining);
+    BOOST_CHECK(rule(iteration, interior, residualPredicting(maxRemaining / 2) / ratio,
+                     residualPredicting(maxRemaining / 2))
+                == Reason::None);
+
+    // The cap, whatever the rate.
+    const int last = ExposedPtFlash::substitutionHandoverCap - 1;
+    BOOST_CHECK(rule(last, 0, -1., -1.) == Reason::Cap);
+    BOOST_CHECK(rule(last - 1, 0, -1., -1.) == Reason::None);
+}
+
+namespace {
+
+// The verbosity-1 log of one flash_solve_scalar call.
+std::string flashLog(ScalarFluidState& fs, const PTFlashMethod method)
+{
+    auto buffer = std::make_shared<std::ostringstream>();
+    Opm::OpmLog::addBackend("HANDOVER_LOG",
+                            std::make_shared<Opm::StreamLog>(*buffer, Opm::Log::MessageType::Debug));
+    try {
+        ExposedPtFlash::flash_solve_scalar(fs, method, 1e-8, 0, 1);
+    }
+    catch (...) {
+        Opm::OpmLog::removeBackend("HANDOVER_LOG");
+        throw;
+    }
+    Opm::OpmLog::removeBackend("HANDOVER_LOG");
+    return buffer->str();
+}
+
+} // anonymous namespace
+
+// Far from critical, from the split at a slightly lower pressure, substitution
+// converges before its rate is even used, and ssi+michelsen never starts
+// Michelsen's method.
+BOOST_AUTO_TEST_CASE(FastSubstitutionNeedsNoMichelsen)
+{
+    constexpr Scalar lowPressure = 20e5;
+    const auto neighbour = flash(makeFeedState(feed, 0.98 * lowPressure, 0.98 * lowPressure,
+                                               temperature),
+                                 PTFlashMethod::SsiNewton, 1e-10);
+    BOOST_REQUIRE(!neighbour.singlePhase);
+    auto fs = makeFeedState(feed, lowPressure, lowPressure, temperature);
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        fs.setKvalue(compIdx, neighbour.K[compIdx]);
+    }
+    fs.setLvalue(neighbour.L);
+    const std::string log = flashLog(fs, PTFlashMethod::SsiMichelsen);
+    BOOST_TEST_MESSAGE(log);
+    BOOST_CHECK(log.find("hands over") == std::string::npos);
+    BOOST_CHECK(log.find("Michelsen's Newton method converged") == std::string::npos);
+
+    Split split;
+    split.singlePhase = false;
+    split.L = fs.L();
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        split.x[compIdx] = fs.moleFraction(FluidSystem::oilPhaseIdx, compIdx);
+        split.y[compIdx] = fs.moleFraction(FluidSystem::gasPhaseIdx, compIdx);
+        split.K[compIdx] = fs.K(compIdx);
+    }
+    checkSameSplit(split, flash(makeFeedState(feed, lowPressure, lowPressure, temperature),
+                                PTFlashMethod::Ssi), 1e-6);
+}
+
+namespace {
+
+// Methane and decane with the interaction coefficient of opmflash's example;
+// the methane-rich feed has a critical point near 400 bar.
+using BinarySystem = Opm::GenericOilGasWaterFluidSystem<Scalar, 2, false>;
+using BinaryState = Opm::CompositionalFluidState<Scalar, BinarySystem>;
+using BinaryFlash = Opm::PTFlash<Scalar, BinarySystem>;
+
+void setUpBinary()
+{
+    using CompParam = typename BinarySystem::ComponentParam;
+    BinarySystem::init();
+    BinarySystem::addComponent(CompParam{"C1", 16.0, 190.6, 46.0e5, 0.0986, 0.011});
+    BinarySystem::addComponent(CompParam{"C10", 142.0, 617.7, 21.0e5, 0.6098, 0.488});
+    BinarySystem::setInteractionCoefficients({0.0411});
+}
+
+BinaryState makeBinaryState(const Scalar p, const Scalar T, const Scalar methane)
+{
+    BinaryState fs;
+    fs.setPressure(BinarySystem::oilPhaseIdx, p);
+    fs.setPressure(BinarySystem::gasPhaseIdx, p);
+    fs.setTemperature(T);
+    fs.setMoleFraction(0, methane);
+    fs.setMoleFraction(1, 1 - methane);
+    for (unsigned compIdx = 0; compIdx < 2; ++compIdx) {
+        fs.setKvalue(compIdx, fs.wilsonK_(compIdx, 0));
+    }
+    fs.setLvalue(-1.);
+    return fs;
+}
+
+} // anonymous namespace
+
+// Near the critical point substitution converges too slowly to finish (ssi
+// alone fails here); ssi+michelsen hands over by its rate, long before the
+// cap, and finds the split of ssi+newton.
+BOOST_AUTO_TEST_CASE(SlowSubstitutionHandsOverEarly)
+{
+    setUpBinary();
+    constexpr Scalar nearCriticalPressure = 380e5;
+    constexpr Scalar T = 300.;
+    constexpr Scalar methane = 0.9;
+
+    auto ssiState = makeBinaryState(nearCriticalPressure, T, methane);
+    BOOST_CHECK_THROW(BinaryFlash::flash_solve_scalar(ssiState, PTFlashMethod::Ssi, 1e-8, 0),
+                      Opm::NumericalProblem);
+
+    auto reference = makeBinaryState(nearCriticalPressure, T, methane);
+    BOOST_REQUIRE(!BinaryFlash::flash_solve_scalar(reference, PTFlashMethod::SsiNewton, 1e-10, 0));
+
+    auto fs = makeBinaryState(nearCriticalPressure, T, methane);
+    auto buffer = std::make_shared<std::ostringstream>();
+    Opm::OpmLog::addBackend("HANDOVER_LOG",
+                            std::make_shared<Opm::StreamLog>(*buffer, Opm::Log::MessageType::Debug));
+    bool singlePhase = true;
+    BOOST_CHECK_NO_THROW(singlePhase = BinaryFlash::flash_solve_scalar(
+                             fs, PTFlashMethod::SsiMichelsen, 1e-8, 0, 1));
+    Opm::OpmLog::removeBackend("HANDOVER_LOG");
+    const std::string log = buffer->str();
+    BOOST_TEST_MESSAGE(log);
+    BOOST_CHECK(!singlePhase);
+
+    // "hands over after N iterations: stalling" or "...: too slow", with N below the cap.
+    const auto at = log.find("hands over after ");
+    BOOST_REQUIRE(at != std::string::npos);
+    const int iterations = std::stoi(log.substr(at + 17));
+    BOOST_CHECK_LT(iterations, ExposedPtFlash::substitutionHandoverCap);
+    BOOST_CHECK(log.find("iteration cap", at) == std::string::npos);
+    BOOST_CHECK_SMALL(fs.L() - reference.L(), 1e-6);
+    for (unsigned compIdx = 0; compIdx < 2; ++compIdx) {
+        BOOST_CHECK_SMALL(fs.moleFraction(BinarySystem::oilPhaseIdx, compIdx)
+                              - reference.moleFraction(BinarySystem::oilPhaseIdx, compIdx),
+                          1e-6);
+        BOOST_CHECK_SMALL(fs.moleFraction(BinarySystem::gasPhaseIdx, compIdx)
+                              - reference.moleFraction(BinarySystem::gasPhaseIdx, compIdx),
+                          1e-6);
+    }
 }
