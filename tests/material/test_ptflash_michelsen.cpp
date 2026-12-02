@@ -39,6 +39,7 @@
 #include <opm/common/Exceptions.hpp>
 #include <opm/common/OpmLog/OpmLog.hpp>
 #include <opm/common/OpmLog/StreamLog.hpp>
+#include <opm/material/common/LDLSolve.hpp>
 #include <opm/material/constraintsolvers/PTFlash.hpp>
 #include <opm/material/constraintsolvers/PTFlashMethod.hpp>
 #include <opm/material/constraintsolvers/RachfordRice.hpp>
@@ -56,6 +57,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -84,6 +86,17 @@ public:
     using Base::substitutionMaxRemaining;
     using Base::substitutionMinIterations;
     using Base::substitutionSlowRatio;
+    using Base::Sensitivities;
+    using Base::compositionVarOffset;
+    using Base::currentSensitivities_;
+    using Base::gasPressureVarIdx;
+    using Base::michelsenSensitivities_;
+    using Base::numStateVariables;
+    using Base::oilPressureVarIdx;
+    using Base::temperatureVarIdx;
+    using Base::transferSensitivities_;
+    using Base::updateDerivativesTwoPhase_;
+    using Base::michelsenSymmetryTolerance;
 };
 
 class ExposedThermalPtFlash : public Opm::PTFlash<Scalar, FluidSystem, true>
@@ -92,6 +105,14 @@ class ExposedThermalPtFlash : public Opm::PTFlash<Scalar, FluidSystem, true>
 
 public:
     using Base::lnFugacityCoefficients_;
+    using Base::Sensitivities;
+    using Base::compositionVarOffset;
+    using Base::currentSensitivities_;
+    using Base::gasPressureVarIdx;
+    using Base::michelsenSensitivities_;
+    using Base::numStateVariables;
+    using Base::oilPressureVarIdx;
+    using Base::temperatureVarIdx;
 };
 
 // Methane, propane and eicosane from their pure-component data, with an
@@ -315,6 +336,102 @@ ComponentVector wilsonRatiosToThePower(const ScalarFluidState& fs, const Scalar 
         K[compIdx] = std::pow(fs.wilsonK_(compIdx, 0), power);
     }
     return K;
+}
+
+// The scalar flash converged tightly, so that two exact derivative routes
+// agree far below the flash tolerance.
+template <class Flash = ExposedPtFlash>
+ScalarFluidState convergedSplit(ScalarFluidState fs,
+                                const PTFlashMethod method = PTFlashMethod::SsiMichelsen)
+{
+    BOOST_REQUIRE(!Flash::flash_solve_scalar(fs, method, 1e-12, 0));
+    return fs;
+}
+
+ComponentVector overallComposition(const ScalarFluidState& fs)
+{
+    ComponentVector z;
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        z[compIdx] = fs.moleFraction(compIdx);
+    }
+    return z;
+}
+
+// Two sensitivity matrices agree along the directions the callers use: the
+// pressures (scaled by their values), the temperature of a thermal flash
+// (scaled by its value), and z_j - z_{N-1}, which keep sum(z) = 1.
+template <class Flash>
+void checkSameSensitivities(const typename Flash::Sensitivities& value,
+                            const typename Flash::Sensitivities& reference,
+                            const ScalarFluidState& fs,
+                            const Scalar tolerance)
+{
+    constexpr int numVars = Flash::numStateVariables;
+    constexpr int offset = Flash::compositionVarOffset;
+    using Direction = std::array<Scalar, numVars>;
+    const auto unit = [](const int varIdx, const Scalar scale) {
+        Direction direction{};
+        direction[varIdx] = scale;
+        return direction;
+    };
+    std::vector<std::pair<std::string, Direction>> directions;
+    directions.emplace_back("p_o", unit(Flash::oilPressureVarIdx,
+                                        fs.pressure(FluidSystem::oilPhaseIdx)));
+    directions.emplace_back("p_g", unit(Flash::gasPressureVarIdx,
+                                        fs.pressure(FluidSystem::gasPhaseIdx)));
+    if constexpr (offset > static_cast<int>(Flash::temperatureVarIdx)) {
+        directions.emplace_back("T", unit(Flash::temperatureVarIdx, fs.temperature(0)));
+    }
+    for (int compIdx = 0; compIdx + 1 < numComponents; ++compIdx) {
+        auto direction = unit(offset + compIdx, 1.);
+        direction[offset + numComponents - 1] = -1.;
+        directions.emplace_back("z_" + std::to_string(compIdx) + " - z_last", direction);
+    }
+    for (int row = 0; row < 2 * numComponents + 1; ++row) {
+        for (const auto& [name, direction] : directions) {
+            Scalar a = 0.;
+            Scalar b = 0.;
+            for (int varIdx = 0; varIdx < numVars; ++varIdx) {
+                a += value[row][varIdx] * direction[varIdx];
+                b += reference[row][varIdx] * direction[varIdx];
+            }
+            BOOST_TEST_CONTEXT("row " << row << " (x, y, L), direction " << name) {
+                BOOST_CHECK_SMALL(a - b, tolerance * (1. + std::abs(b)));
+            }
+        }
+    }
+}
+
+// michelsenSensitivities_() gives nothing at the scalar state, and the
+// derivative pass gives the (x, y, L) residuals' derivatives, to the bit.
+void checkFallsBackToCurrentPass(const ScalarFluidState& scalar)
+{
+    using Evaluation = Opm::DenseAd::Evaluation<Scalar, 1>;
+    using FluidState = Opm::CompositionalFluidState<Evaluation, FluidSystem>;
+    const auto z = overallComposition(scalar);
+    BOOST_CHECK(!ExposedPtFlash::michelsenSensitivities_(scalar, z, 0).has_value());
+
+    // The caller's state: derivatives in the pressure.
+    FluidState fs;
+    for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+        fs.setPressure(phaseIdx, Evaluation(scalar.pressure(phaseIdx), 0));
+    }
+    fs.setTemperature(scalar.temperature(0));
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        fs.setMoleFraction(compIdx, z[compIdx]);
+    }
+    auto dispatched = fs;
+    ExposedPtFlash::updateDerivativesTwoPhase_(scalar, dispatched, 0, std::nullopt);
+    auto expected = fs;
+    ExposedPtFlash::transferSensitivities_(
+        scalar, ExposedPtFlash::currentSensitivities_(scalar, z, 0, std::nullopt), expected);
+    BOOST_CHECK_EQUAL(dispatched.L().derivative(0), expected.L().derivative(0));
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+            BOOST_CHECK_EQUAL(dispatched.moleFraction(phaseIdx, compIdx).derivative(0),
+                              expected.moleFraction(phaseIdx, compIdx).derivative(0));
+        }
+    }
 }
 
 } // anonymous namespace
@@ -602,18 +719,24 @@ BOOST_AUTO_TEST_CASE(UnequalPhasePressures)
 // converged the split.
 BOOST_AUTO_TEST_CASE(DerivativesMatchNewton)
 {
-    using Evaluation = Opm::DenseAd::Evaluation<Scalar, numComponents + 1>;
+    using Evaluation = Opm::DenseAd::Evaluation<Scalar, numComponents>;
     using FluidState = Opm::CompositionalFluidState<Evaluation, FluidSystem>;
     using PtFlash = Opm::PTFlash<Scalar, FluidSystem>;
     const auto makeState = [] {
         FluidState fs;
-        // The pressure is variable 0 and z_i variable i + 1.
+        // The pressure is variable 0 and z_i variable i + 1; as in the
+        // simulator, the last fraction is dependent.
         fs.setPressure(FluidSystem::oilPhaseIdx, Evaluation(pressure, 0));
         fs.setPressure(FluidSystem::gasPhaseIdx, Evaluation(pressure, 0));
         fs.setTemperature(temperature);
-        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-            fs.setMoleFraction(compIdx, Evaluation(feed[compIdx], compIdx + 1));
+        Evaluation last = 1.;
+        for (unsigned compIdx = 0; compIdx + 1 < numComponents; ++compIdx) {
+            const Evaluation z(feed[compIdx], compIdx + 1);
+            fs.setMoleFraction(compIdx, z);
+            last -= z;
         }
+        last.setValue(feed[numComponents - 1]);
+        fs.setMoleFraction(numComponents - 1, last);
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             fs.setKvalue(compIdx, fs.wilsonK_(compIdx, 0));
         }
@@ -645,6 +768,190 @@ BOOST_AUTO_TEST_CASE(DerivativesMatchNewton)
             }
         }
     }
+}
+
+// The derivatives from Michelsen's equations are those of the (x, y, L)
+// residuals along sum(dz) = 0, at equal and unequal phase pressures, and in
+// the temperature of a thermal flash.
+BOOST_AUTO_TEST_CASE(MichelsenSensitivitiesMatchCurrentPass)
+{
+    for (const Scalar gasPressure : {pressure, 1.05 * pressure}) {
+        BOOST_TEST_CONTEXT("p_g / p_o = " << gasPressure / pressure) {
+            const auto fs
+                = convergedSplit(makeFeedState(feed, pressure, gasPressure, temperature));
+            const auto z = overallComposition(fs);
+            const auto michelsen = ExposedPtFlash::michelsenSensitivities_(fs, z, 0);
+            BOOST_REQUIRE(michelsen.has_value());
+            const auto current = ExposedPtFlash::currentSensitivities_(fs, z, 0, std::nullopt);
+            checkSameSensitivities<ExposedPtFlash>(*michelsen, current, fs, 1e-8);
+        }
+    }
+    BOOST_TEST_CONTEXT("thermal") {
+        const auto fs = convergedSplit<ExposedThermalPtFlash>(
+            makeFeedState(feed, pressure, pressure, temperature));
+        const auto z = overallComposition(fs);
+        const auto michelsen = ExposedThermalPtFlash::michelsenSensitivities_(fs, z, 0);
+        BOOST_REQUIRE(michelsen.has_value());
+        const auto current
+            = ExposedThermalPtFlash::currentSensitivities_(fs, z, 0, std::nullopt);
+        checkSameSensitivities<ExposedThermalPtFlash>(*michelsen, current, fs, 1e-8);
+    }
+}
+
+// solve() after a flash without a Newton Jacobian takes Michelsen's route; its
+// derivatives match central differences of tight scalar flashes in p, and in
+// z_0 and z_1 with z_2 dependent.
+BOOST_AUTO_TEST_CASE(MichelsenDerivativesMatchFiniteDifferences)
+{
+    using Evaluation = Opm::DenseAd::Evaluation<Scalar, numComponents>;
+    using FluidState = Opm::CompositionalFluidState<Evaluation, FluidSystem>;
+    constexpr Scalar tolerance = 1e-12;
+    FluidState fs;
+    fs.setPressure(FluidSystem::oilPhaseIdx, Evaluation(pressure, 0));
+    fs.setPressure(FluidSystem::gasPhaseIdx, Evaluation(pressure, 0));
+    fs.setTemperature(temperature);
+    Evaluation last = 1.;
+    for (unsigned compIdx = 0; compIdx + 1 < numComponents; ++compIdx) {
+        const Evaluation z(feed[compIdx], compIdx + 1);
+        fs.setMoleFraction(compIdx, z);
+        last -= z;
+    }
+    last.setValue(feed[numComponents - 1]);
+    fs.setMoleFraction(numComponents - 1, last);
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        fs.setKvalue(compIdx, fs.wilsonK_(compIdx, 0));
+    }
+    fs.setLvalue(-1.);
+    using PtFlash = Opm::PTFlash<Scalar, FluidSystem>;
+    BOOST_REQUIRE(!PtFlash::solve(fs, PTFlashMethod::SsiMichelsen, tolerance, 0));
+
+    // Variable 0 is p, scaled by its value; variables 1 and 2 move z_0 or z_1
+    // against z_2.
+    for (int varIdx = 0; varIdx < Evaluation::numVars; ++varIdx) {
+        const Scalar step = varIdx == 0 ? 1e-5 * pressure : 1e-5;
+        const Scalar scale = varIdx == 0 ? pressure : 1.;
+        const auto shifted = [&](const Scalar sign) {
+            Composition z = feed;
+            Scalar p = pressure;
+            if (varIdx == 0) {
+                p += sign * step;
+            } else {
+                z[varIdx - 1] += sign * step;
+                z[numComponents - 1] -= sign * step;
+            }
+            return flash(makeFeedState(z, p, p, temperature), PTFlashMethod::SsiMichelsen,
+                         tolerance);
+        };
+        const auto plus = shifted(1.);
+        const auto minus = shifted(-1.);
+        BOOST_REQUIRE(!plus.singlePhase && !minus.singlePhase);
+        const auto check = [&](const Evaluation& value, const Scalar valuePlus,
+                               const Scalar valueMinus) {
+            const Scalar finiteDifference = (valuePlus - valueMinus) / (2 * step) * scale;
+            const Scalar derivative = value.derivative(varIdx) * scale;
+            BOOST_CHECK_SMALL(derivative - finiteDifference, 1e-6 * (1. + std::abs(derivative)));
+        };
+        BOOST_TEST_CONTEXT("variable " << varIdx) {
+            BOOST_TEST_CONTEXT("L") {
+                check(fs.L(), plus.L, minus.L);
+            }
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                BOOST_TEST_CONTEXT("component " << compIdx) {
+                    check(fs.moleFraction(FluidSystem::oilPhaseIdx, compIdx), plus.x[compIdx],
+                          minus.x[compIdx]);
+                    check(fs.moleFraction(FluidSystem::gasPhaseIdx, compIdx), plus.y[compIdx],
+                          minus.y[compIdx]);
+                }
+            }
+        }
+    }
+}
+
+// A component absent from the feed: Michelsen's route, which eliminates its
+// known row, agrees with the (x, y, L) residuals, and a trace of it splits by
+// K = phi^L p_o / (phi^V p_g).
+BOOST_AUTO_TEST_CASE(AbsentComponentDerivatives)
+{
+    constexpr Composition withoutPropane{0.75, 0., 0.25};
+    const auto fs = convergedSplit(makeFeedState(withoutPropane, pressure, pressure, temperature),
+                                   PTFlashMethod::Ssi);
+    const auto z = overallComposition(fs);
+    const auto michelsen = ExposedPtFlash::michelsenSensitivities_(fs, z, 0);
+    BOOST_REQUIRE(michelsen.has_value());
+    const auto current = ExposedPtFlash::currentSensitivities_(fs, z, 0, std::nullopt);
+    checkSameSensitivities<ExposedPtFlash>(*michelsen, current, fs, 1e-8);
+
+    const Scalar L = fs.L();
+    const Scalar K = std::exp(
+        ExposedPtFlash::lnFugacityCoefficients_(fs, FluidSystem::oilPhaseIdx, 0).value[1]
+        - ExposedPtFlash::lnFugacityCoefficients_(fs, FluidSystem::gasPhaseIdx, 0).value[1]);
+    const unsigned propaneColumn = ExposedPtFlash::compositionVarOffset + 1;
+    BOOST_CHECK_CLOSE((*michelsen)[1][propaneColumn], 1. / (L + (1 - L) * K), 1e-10);
+    BOOST_CHECK_CLOSE((*michelsen)[numComponents + 1][propaneColumn], K / (L + (1 - L) * K),
+                      1e-10);
+}
+
+// Where B is not positive definite, as at a near-trivial split of an unstable
+// feed, Michelsen's route gives nothing and the derivative pass uses the
+// (x, y, L) residuals instead.
+BOOST_AUTO_TEST_CASE(FallsBackWhereBIsNotPositiveDefinite)
+{
+    std::optional<ScalarFluidState> indefinite;
+    for (Scalar T = 280.; T <= 520. && !indefinite; T += 40.) {
+        for (Scalar pBar = 10.; pBar <= 400. && !indefinite; pBar += 20.) {
+            auto fs = makeFeedState(feed, pBar * 1e5, pBar * 1e5, T);
+            auto K = wilsonRatiosToThePower(fs, 0.05);
+            const ComponentVector z = toVector(feed);
+            Scalar L = Opm::RachfordRice::solve(K, z);
+            if (!(L > 0. && L < 1.)) {
+                continue;
+            }
+            ExposedPtFlash::computeLiquidVapor_(fs, L, K, z);
+            fs.setLvalue(L);
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                fs.setKvalue(compIdx, K[compIdx]);
+            }
+            const auto system = ExposedPtFlash::assembleMichelsen_(L, fs, z, 0);
+            ComponentVector solution;
+            if (!Opm::LDLSolve(system.matrix, solution, system.residual)) {
+                indefinite = fs;
+            }
+        }
+    }
+    BOOST_REQUIRE(indefinite.has_value());
+    checkFallsBackToCurrentPass(*indefinite);
+}
+
+// A heavy component in a cold liquid reaches the lower bound CubicEOS clamps
+// the fugacity coefficient to, so Phi-hat is not symmetric, and symmetrising
+// it would change the derivatives: the derivative pass uses the (x, y, L)
+// residuals, which the flash solved, clamp included.
+BOOST_AUTO_TEST_CASE(FallsBackWhereAFugacityCoefficientIsClamped)
+{
+    std::optional<ScalarFluidState> clamped;
+    for (Scalar T = 300.; T >= 200. && !clamped; T -= 10.) {
+        for (Scalar pBar = 10.; pBar <= 100. && !clamped; pBar += 10.) {
+            auto fs = makeFeedState(feed, pBar * 1e5, pBar * 1e5, T);
+            if (ExposedPtFlash::flash_solve_scalar(fs, PTFlashMethod::SsiMichelsen, 1e-10, 0)) {
+                continue;
+            }
+            const auto liquid
+                = ExposedPtFlash::lnFugacityCoefficients_(fs, FluidSystem::oilPhaseIdx, 0);
+            if (liquid.relative_asymmetry > ExposedPtFlash::michelsenSymmetryTolerance) {
+                clamped = fs;
+            }
+        }
+    }
+    BOOST_REQUIRE(clamped.has_value());
+    // The clamp is the cause: eicosane's liquid fugacity coefficient sits at
+    // the lower bound of CubicEOS, 1e-10 (no volume shift in this fluid).
+    using ParamCache = FluidSystem::ParameterCache<Scalar>;
+    ParamCache paramCache(0);
+    paramCache.updatePhase(*clamped, FluidSystem::oilPhaseIdx);
+    BOOST_CHECK_EQUAL(
+        FluidSystem::fugacityCoefficient(*clamped, paramCache, FluidSystem::oilPhaseIdx, 2),
+        1e-10);
+    checkFallsBackToCurrentPass(*clamped);
 }
 
 // A lean gas whose trace of eicosane drops out as a liquid fraction of about
