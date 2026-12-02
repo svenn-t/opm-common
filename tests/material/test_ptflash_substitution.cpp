@@ -26,15 +26,19 @@
  * \file
  *
  * \brief Successive substitution in the two-phase PT flash: the
- *        Rachford-Rice root it takes the liquid fraction from, and the
+ *        Rachford-Rice root it takes the liquid fraction from, the
  *        derivatives of its split, from Michelsen's equations with the
- *        derivatives of \f$\ln \phi\f$.
+ *        derivatives of \f$\ln \phi\f$, and its handover to Newton in
+ *        ssi+newton when it converges slowly.
  */
 #include "config.h"
 
 #define BOOST_TEST_MODULE PtFlashSubstitution
 #include <boost/test/unit_test.hpp>
 
+#include <opm/common/Exceptions.hpp>
+#include <opm/common/OpmLog/OpmLog.hpp>
+#include <opm/common/OpmLog/StreamLog.hpp>
 #include <opm/material/common/LDLSolve.hpp>
 #include <opm/material/constraintsolvers/PTFlash.hpp>
 #include <opm/material/constraintsolvers/PTFlashMethod.hpp>
@@ -48,7 +52,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -82,6 +88,13 @@ public:
     using Base::temperatureVarIdx;
     using Base::transferSensitivities_;
     using Base::updateDerivativesTwoPhase_;
+    using Base::HandoverReason;
+    using Base::flashScalar_;
+    using Base::substitutionHandover_;
+    using Base::substitutionHandoverCap;
+    using Base::substitutionMaxRemaining;
+    using Base::substitutionMinIterations;
+    using Base::substitutionSlowRatio;
 };
 
 class ExposedThermalPtFlash : public Opm::PTFlash<Scalar, FluidSystem, true>
@@ -726,4 +739,199 @@ BOOST_AUTO_TEST_CASE(FallsBackWhereAFugacityCoefficientIsClamped)
         FluidSystem::fugacityCoefficient(*clamped, paramCache, FluidSystem::oilPhaseIdx, 2),
         1e-10);
     checkFallsBackToCurrentPass(*clamped);
+}
+
+// The rule of the adaptive handover, in terms of its constants so that it
+// holds for any tuning of them.
+BOOST_AUTO_TEST_CASE(SubstitutionHandoverRule)
+{
+    using Reason = ExposedPtFlash::HandoverReason;
+    constexpr Scalar tolerance = 1e-8;
+    const int minimum = ExposedPtFlash::substitutionMinIterations;
+    const int iteration = minimum + 1;
+    const int interior = minimum + 1;
+    const Scalar slow = ExposedPtFlash::substitutionSlowRatio;
+    const Scalar maxRemaining = ExposedPtFlash::substitutionMaxRemaining;
+    const auto rule = [&](int it, int in, Scalar previous, Scalar residual) {
+        return ExposedPtFlash::substitutionHandover_(it, in, previous, residual, tolerance);
+    };
+
+    // A stalling rate hands over, but not before the minimum interior iterations,
+    // and not across an endpoint iterate.
+    BOOST_CHECK(rule(iteration, interior, 1e-2, slow * 1e-2) == Reason::Stalling);
+    BOOST_CHECK(rule(iteration, minimum, 1e-2, slow * 1e-2) == Reason::None);
+    BOOST_CHECK(rule(iteration, interior, -1., slow * 1e-2) == Reason::None);
+    BOOST_CHECK(rule(iteration, interior, 1e-2, -1.) == Reason::None);
+
+    // A converging rate hands over when it predicts more remaining iterations
+    // than allowed: r = tol / q^n predicts n.
+    const Scalar ratio = slow / 2;
+    const auto residualPredicting = [&](Scalar n) { return tolerance / std::pow(ratio, n); };
+    BOOST_CHECK(rule(iteration, interior, residualPredicting(maxRemaining + 1) / ratio,
+                     residualPredicting(maxRemaining + 1))
+                == Reason::TooManyRemaining);
+    BOOST_CHECK(rule(iteration, interior, residualPredicting(maxRemaining / 2) / ratio,
+                     residualPredicting(maxRemaining / 2))
+                == Reason::None);
+
+    // The cap, whatever the rate.
+    const int last = ExposedPtFlash::substitutionHandoverCap - 1;
+    BOOST_CHECK(rule(last, 0, -1., -1.) == Reason::Cap);
+    BOOST_CHECK(rule(last - 1, 0, -1., -1.) == Reason::None);
+}
+
+namespace {
+
+// The verbosity-1 log of one flash, and whether Newton finished it.
+template <class Flash, class FluidState>
+std::pair<std::string, bool> flashLog(FluidState& fs, const PTFlashMethod method)
+{
+    auto buffer = std::make_shared<std::ostringstream>();
+    Opm::OpmLog::addBackend("HANDOVER_LOG",
+                            std::make_shared<Opm::StreamLog>(*buffer, Opm::Log::MessageType::Debug));
+    bool endedInNewton = false;
+    try {
+        endedInNewton = Flash::flashScalar_(fs, method, 1e-8, 0, 1).newton_jacobian.has_value();
+    }
+    catch (...) {
+        Opm::OpmLog::removeBackend("HANDOVER_LOG");
+        throw;
+    }
+    Opm::OpmLog::removeBackend("HANDOVER_LOG");
+    return {buffer->str(), endedInNewton};
+}
+
+} // anonymous namespace
+
+// Far from critical, from the split at a slightly lower pressure, substitution
+// converges before its rate is even used, and ssi+newton never starts Newton.
+BOOST_AUTO_TEST_CASE(FastSubstitutionNeedsNoNewton)
+{
+    constexpr Scalar lowPressure = 20e5;
+    const auto neighbour = flash(makeFeedState(feed, 0.98 * lowPressure, 0.98 * lowPressure,
+                                               temperature),
+                                 PTFlashMethod::SsiNewton, 1e-10);
+    BOOST_REQUIRE(!neighbour.singlePhase);
+    auto fs = makeFeedState(feed, lowPressure, lowPressure, temperature);
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        fs.setKvalue(compIdx, neighbour.y[compIdx] / neighbour.x[compIdx]);
+    }
+    fs.setLvalue(neighbour.L);
+    const auto [log, endedInNewton] = flashLog<ExposedPtFlash>(fs, PTFlashMethod::SsiNewton);
+    BOOST_TEST_MESSAGE(log);
+    BOOST_CHECK(log.find("hands over") == std::string::npos);
+    BOOST_CHECK(!endedInNewton);
+
+    Split split;
+    split.singlePhase = false;
+    split.L = fs.L();
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        split.x[compIdx] = fs.moleFraction(FluidSystem::oilPhaseIdx, compIdx);
+        split.y[compIdx] = fs.moleFraction(FluidSystem::gasPhaseIdx, compIdx);
+    }
+    checkSameSplit(split, flash(makeFeedState(feed, lowPressure, lowPressure, temperature),
+                                PTFlashMethod::Ssi), 1e-6);
+}
+
+namespace {
+
+// Methane and decane with the interaction coefficient of opmflash's example;
+// the methane-rich feed has a critical point near 400 bar.
+using BinarySystem = Opm::GenericOilGasWaterFluidSystem<Scalar, 2, false>;
+using BinaryState = Opm::CompositionalFluidState<Scalar, BinarySystem>;
+
+class ExposedBinaryFlash : public Opm::PTFlash<Scalar, BinarySystem>
+{
+    using Base = Opm::PTFlash<Scalar, BinarySystem>;
+
+public:
+    using Base::flashScalar_;
+};
+
+void setUpBinary()
+{
+    using CompParam = typename BinarySystem::ComponentParam;
+    BinarySystem::init();
+    BinarySystem::addComponent(CompParam{"C1", 16.0, 190.6, 46.0e5, 0.0986, 0.011});
+    BinarySystem::addComponent(CompParam{"C10", 142.0, 617.7, 21.0e5, 0.6098, 0.488});
+    BinarySystem::setInteractionCoefficients({0.0411});
+}
+
+BinaryState makeBinaryState(const Scalar p, const Scalar T, const Scalar methane)
+{
+    BinaryState fs;
+    fs.setPressure(BinarySystem::oilPhaseIdx, p);
+    fs.setPressure(BinarySystem::gasPhaseIdx, p);
+    fs.setTemperature(T);
+    fs.setMoleFraction(0, methane);
+    fs.setMoleFraction(1, 1 - methane);
+    for (unsigned compIdx = 0; compIdx < 2; ++compIdx) {
+        fs.setKvalue(compIdx, fs.wilsonK_(compIdx, 0));
+    }
+    fs.setLvalue(-1.);
+    return fs;
+}
+
+} // anonymous namespace
+
+// Near the critical point substitution converges too slowly to finish (ssi
+// alone fails here); ssi+newton hands over by its rate, long before the cap,
+// Newton finishes, and the split is that of a tighter solve.
+BOOST_AUTO_TEST_CASE(SlowSubstitutionHandsOverEarly)
+{
+    setUpBinary();
+    constexpr Scalar nearCriticalPressure = 380e5;
+    constexpr Scalar T = 300.;
+    constexpr Scalar methane = 0.9;
+
+    auto ssiState = makeBinaryState(nearCriticalPressure, T, methane);
+    BOOST_CHECK_THROW(
+        ExposedBinaryFlash::flash_solve_scalar(ssiState, PTFlashMethod::Ssi, 1e-8, 0),
+        Opm::NumericalProblem);
+
+    auto reference = makeBinaryState(nearCriticalPressure, T, methane);
+    BOOST_REQUIRE(
+        !ExposedBinaryFlash::flash_solve_scalar(reference, PTFlashMethod::SsiNewton, 1e-12, 0));
+
+    auto fs = makeBinaryState(nearCriticalPressure, T, methane);
+    const auto [log, endedInNewton]
+        = flashLog<ExposedBinaryFlash>(fs, PTFlashMethod::SsiNewton);
+    BOOST_TEST_MESSAGE(log);
+    BOOST_CHECK(endedInNewton);
+
+    // "hands over after N iterations: stalling" or "...: too slow", with N below the cap.
+    const auto at = log.find("hands over after ");
+    BOOST_REQUIRE(at != std::string::npos);
+    const int iterations = std::stoi(log.substr(at + 17));
+    BOOST_CHECK_LT(iterations, ExposedPtFlash::substitutionHandoverCap);
+    BOOST_CHECK(log.find("iteration cap", at) == std::string::npos);
+    BOOST_CHECK_SMALL(fs.L() - reference.L(), 1e-6);
+    for (unsigned compIdx = 0; compIdx < 2; ++compIdx) {
+        BOOST_CHECK_SMALL(fs.moleFraction(BinarySystem::oilPhaseIdx, compIdx)
+                              - reference.moleFraction(BinarySystem::oilPhaseIdx, compIdx),
+                          1e-6);
+        BOOST_CHECK_SMALL(fs.moleFraction(BinarySystem::gasPhaseIdx, compIdx)
+                              - reference.moleFraction(BinarySystem::gasPhaseIdx, compIdx),
+                          1e-6);
+    }
+}
+
+// The two cold starts of the methane-rich binary near its critical point that
+// failed with five fixed substitution steps before Newton: Newton started too
+// far from the split, and substitution, the fallback, cannot finish there.
+// The minimum of interior iterations before an adaptive handover gives Newton
+// a closer start.
+BOOST_AUTO_TEST_CASE(NearCriticalColdStartsConverge)
+{
+    setUpBinary();
+    constexpr Scalar methane = 0.9;
+    for (const auto& [pBar, T] : {std::pair{350., 390.}, std::pair{380., 260.}}) {
+        BOOST_TEST_CONTEXT("p = " << pBar << " bar, T = " << T << " K") {
+            auto fs = makeBinaryState(pBar * 1e5, T, methane);
+            bool singlePhase = true;
+            BOOST_CHECK_NO_THROW(singlePhase = ExposedBinaryFlash::flash_solve_scalar(
+                                     fs, PTFlashMethod::SsiNewton, 1e-8, 0));
+            BOOST_CHECK(!singlePhase);
+        }
+    }
 }

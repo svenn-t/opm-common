@@ -334,16 +334,17 @@ FluidState makeState(const Scalar p, const Scalar t, const Scalar first_componen
     return fs;
 }
 
-SingularFluidState makeSingularState()
+// The pressure is a power of two, which preserves the deliberately exact row
+// dependence even when the compiler contracts floating-point operations.
+SingularFluidState makeSingularState(const Scalar pressure = 4194304.0, // 2^22 Pa
+                                     const Scalar temperature = 295.0)
 {
     SingularFluidState fs;
     for (unsigned phaseIdx = 0; phaseIdx < SingularFluidSystem::numPhases; ++phaseIdx) {
-        // Preserve the deliberately exact row dependence even when the
-        // compiler contracts floating-point operations.
-        fs.setPressure(phaseIdx, 4194304.0); // 2^22 Pa
+        fs.setPressure(phaseIdx, pressure);
         fs.setSaturation(phaseIdx, 0.5);
     }
-    fs.setTemperature(295.0);
+    fs.setTemperature(temperature);
     for (int compIdx = 0; compIdx < SingularFluidSystem::numComponents; ++compIdx) {
         fs.setMoleFraction(compIdx, 0.5);
     }
@@ -358,9 +359,8 @@ SingularComponentVector makeOverallComposition()
     return z;
 }
 
-SingularComponentVector makeInitialK()
+SingularComponentVector makeInitialK(const SingularFluidState& fs = makeSingularState())
 {
-    const auto fs = makeSingularState();
     SingularComponentVector K;
     for (int compIdx = 0; compIdx < SingularFluidSystem::numComponents; ++compIdx) {
         K[compIdx] = fs.wilsonK_(compIdx, /*eosRegionIdx=*/0);
@@ -435,13 +435,15 @@ BOOST_AUTO_TEST_CASE(NewtonRecoveryRetriesFromStabilityEstimate)
 }
 
 // A singular FieldMatrix solve must trigger the hybrid SSI fallback rather
-// than escape as an uncaught Dune::FMatrixError.
+// than escape as an uncaught Dune::FMatrixError. At this state substitution
+// converges slowly enough to hand over to Newton, but finishes as the fallback.
 BOOST_AUTO_TEST_CASE(SingularJacobianFallsBackToSsi)
 {
     const auto z = makeOverallComposition();
+    const auto makeState = [] { return makeSingularState(8388608.0 /* 2^23 Pa */, 550.0); };
 
-    auto newtonState = makeSingularState();
-    auto newtonK = makeInitialK();
+    auto newtonState = makeState();
+    auto newtonK = makeInitialK(newtonState);
     Scalar newtonL = 0.5;
     BOOST_CHECK_THROW(SingularPtFlash::flash_2ph(z,
                                                  PTFlashMethod::Newton,
@@ -452,14 +454,14 @@ BOOST_AUTO_TEST_CASE(SingularJacobianFallsBackToSsi)
                                                  /*eosRegionIdx=*/0),
                       Dune::FMatrixError);
 
-    auto ssiState = makeSingularState();
-    auto ssiK = makeInitialK();
+    auto ssiState = makeState();
+    auto ssiK = makeInitialK(ssiState);
     Scalar ssiL = 0.5;
     SingularPtFlash::flash_2ph(z, PTFlashMethod::Ssi, ssiK, ssiL, ssiState, 1.e-8,
                                /*eosRegionIdx=*/0);
 
-    auto hybridState = makeSingularState();
-    auto hybridK = makeInitialK();
+    auto hybridState = makeState();
+    auto hybridK = makeInitialK(hybridState);
     Scalar hybridL = 0.5;
     SingularFluidSystem::adFugacityCalls = 0;
     BOOST_REQUIRE_NO_THROW(SingularPtFlash::flash_2ph(z,

@@ -59,6 +59,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include <fmt/format.h>
@@ -839,11 +840,12 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug("Calculate composition using Successive Substitution.");
             }
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
+            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, SubstitutionHandover::None, flash_tolerance, eosRegionIdx, verbosity);
             break;
 
         case PTFlashMethod::SsiNewton:
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
+            // Substitution hands over to Newton when it slows down.
+            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, SubstitutionHandover::Adaptive, flash_tolerance, eosRegionIdx, verbosity);
             if (!converged && at_endpoint()) {
                 if (verbosity >= 1) {
                     OpmLog::debug("Successive substitution is still at a Rachford-Rice "
@@ -853,7 +855,7 @@ protected:
                                                                L_scalar,
                                                                fluid_state_scalar,
                                                                z_scalar,
-                                                               false,
+                                                               SubstitutionHandover::None,
                                                                flash_tolerance,
                                                                eosRegionIdx,
                                                                verbosity);
@@ -875,7 +877,7 @@ protected:
                             "Newton did not finish the composition update ({}); "
                             "switching back to successive substitution.", error.what()));
                     }
-                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
+                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, SubstitutionHandover::None, flash_tolerance, eosRegionIdx, verbosity);
                 };
                 try {
                     newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
@@ -1945,6 +1947,97 @@ protected:
         fluid_state.setLvalue(liquid_fraction);
     } //end updateDerivativesSinglePhase
 
+    //! How successive substitution ends when it has not converged.
+    enum class SubstitutionHandover {
+        //! Substitution alone: up to 100 iterations, then the solve fails.
+        None,
+        //! Hand over to Newton once the convergence rate says that it is
+        //! cheaper than more substitution; see substitutionHandover_().
+        Adaptive,
+    };
+
+    // The next four were tuned with a standalone flash benchmark of seven
+    // fluids (two to seven components), cold and warm starts. Against a fixed
+    // five substitution steps before Newton, ssi+newton took about 0.79 (cold)
+    // and 0.71 (warm) of the time and solved the two near-critical states that
+    // failed before. The minimum matters there: Newton needs a close start,
+    // and with a minimum of two interior iterations five such states failed,
+    // with four the same two as before.
+    //! Interior iterations before the rate of an Adaptive handover is used;
+    //! Newton needs a start close enough to the solution.
+    static constexpr int substitutionMinIterations = 6;
+    //! Residual ratio \f$q_k = r_k / r_{k-1}\f$ at or above which substitution
+    //! counts as stalling.
+    static constexpr Scalar substitutionSlowRatio = 0.9;
+    //! Predicted remaining substitution iterations above which a few
+    //! quadratically converging Newton steps are cheaper.
+    static constexpr Scalar substitutionMaxRemaining = 20;
+    //! Iterations after which an Adaptive handover happens in any case.
+    static constexpr int substitutionHandoverCap = 30;
+
+    //! Why substitution hands over to Newton.
+    enum class HandoverReason { None, Stalling, TooManyRemaining, Cap };
+
+    //! The handover reason, as logged.
+    static std::string_view handoverReasonText_(const HandoverReason reason)
+    {
+        switch (reason) {
+        case HandoverReason::Stalling:
+            return "stalling";
+        case HandoverReason::TooManyRemaining:
+            return "too slow";
+        case HandoverReason::Cap:
+            return "iteration cap";
+        case HandoverReason::None:
+            break;
+        }
+        return "none";
+    }
+
+    /*!
+     * \brief The rule of an Adaptive handover, after iteration \p iteration.
+     *
+     * With the residuals \f$r_k\f$ of the interior iterates (L in (0, 1)),
+     * the rate \f$q_k = r_k / r_{k-1}\f$ predicts
+     * \f$n = \ln(\mathrm{tol} / r_k) / \ln q_k\f$ more substitution iterations.
+     * Substitution hands over when \f$q_k \ge\f$ substitutionSlowRatio
+     * (stalling), when \f$n >\f$ substitutionMaxRemaining (converging, but
+     * slower than a few Newton steps would), or once substitutionHandoverCap
+     * iterations are done. The rate is used only after
+     * substitutionMinIterations interior iterations, and not at a
+     * Rachford-Rice endpoint, where Newton cannot start and the residual
+     * measures the update of K instead.
+     *
+     * \param iteration The iteration just done, counted from zero.
+     * \param interior_iterations The interior iterations so far, this one included.
+     * \param previous_residual \f$r_{k-1}\f$, or a non-positive value when the
+     *        previous iterate was not interior.
+     * \param residual \f$r_k\f$, or a non-positive value at an endpoint.
+     */
+    static HandoverReason substitutionHandover_(const int iteration,
+                                                const int interior_iterations,
+                                                const Scalar previous_residual,
+                                                const Scalar residual,
+                                                const Scalar tolerance)
+    {
+        if (iteration + 1 >= substitutionHandoverCap) {
+            return HandoverReason::Cap;
+        }
+        if (interior_iterations <= substitutionMinIterations || !(previous_residual > 0.)
+            || !(residual > 0.)) {
+            return HandoverReason::None;
+        }
+        const Scalar ratio = residual / previous_residual;
+        if (ratio >= substitutionSlowRatio) {
+            return HandoverReason::Stalling;
+        }
+        const Scalar remaining = std::log(tolerance / residual) / std::log(ratio);
+        if (remaining > substitutionMaxRemaining) {
+            return HandoverReason::TooManyRemaining;
+        }
+        return HandoverReason::None;
+    }
+
     /*!
      * \brief Successive substitution for the two-phase compositions.
      *
@@ -1953,9 +2046,11 @@ protected:
      *
      * \f[ K_i \leftarrow K_i \frac{f_i^{L}}{f_i^{V}}, \f]
      *
-     * until \f$\| f^{L} / f^{V} - 1 \|\f$ is below tolerance. As a
-     * conditioner for Newton it takes a few steps; on its own it may take
-     * many.
+     * until \f$\| f^{L} / f^{V} - 1 \|\f$ is below tolerance. On its own
+     * (\p handover None) it may take many steps and fails after 100. Before
+     * Newton (\p handover Adaptive) it hands over when substitutionHandover_()
+     * finds the convergence too slow; it then returns false with the last
+     * accepted K and L.
      *
      * At a Rachford-Rice endpoint the absent phase is normalised separately,
      * so \f$y_i = K_i x_i\f$ no longer holds. There we update
@@ -1968,13 +2063,14 @@ protected:
                                                    typename ComponentVector::field_type& L,
                                                    FlashFluidState& fluid_state,
                                                    const ComponentVector& z,
-                                                   const bool run_newton_afterwards,
+                                                   const SubstitutionHandover handover,
                                                    const Scalar flash_tolerance,
                                                    const unsigned eosRegionIdx,
                                                    const int verbosity)
     {
-        // Limit conditioning passes before Newton; standalone substitution runs longer.
-        const int max_iterations = run_newton_afterwards ? 5 : 100;
+        // Standalone substitution runs longest; before Newton it hands over.
+        const int max_iterations
+            = handover == SubstitutionHandover::Adaptive ? substitutionHandoverCap : 100;
 
         // Print initial guess
         if (verbosity >= 1) {
@@ -2001,6 +2097,9 @@ protected:
             }
         }
         std::string rejection;
+        // Residuals of the interior iterates, for an Adaptive handover.
+        int interior_iterations = 0;
+        Scalar previous_residual = -1.;
         for (int iteration = 0; iteration < max_iterations; ++iteration) {
             // Compute (normalized) liquid and vapor mole fractions
             computeLiquidVapor_(fluid_state, L, K, z);
@@ -2101,6 +2200,28 @@ protected:
                     break;
                 }
                 K = next_K;
+
+                if (handover == SubstitutionHandover::Adaptive) {
+                    const Scalar residual
+                        = at_endpoint ? -1. : Opm::getValue(substitution_residual.two_norm());
+                    interior_iterations += at_endpoint ? 0 : 1;
+                    const auto reason = substitutionHandover_(
+                        iteration, interior_iterations, previous_residual, residual,
+                        flash_tolerance);
+                    if (reason != HandoverReason::None) {
+                        if (verbosity >= 1) {
+                            OpmLog::debug(fmt::format(
+                                "Successive substitution hands over after {} iterations: {} "
+                                "(residual {}, previous {})",
+                                iteration + 1,
+                                handoverReasonText_(reason),
+                                residual,
+                                previous_residual));
+                        }
+                        return false;
+                    }
+                    previous_residual = residual;
+                }
             }
         }
         // did not get converged. check whether we will do more newton later afterward
@@ -2113,7 +2234,7 @@ protected:
             // At an endpoint the caller could only continue substitution from
             // this K, which would reject the same iterate again.
             const bool rejected_at_endpoint = !rejection.empty() && (L == 0 || L == 1);
-            if (!run_newton_afterwards || rejected_at_endpoint) {
+            if (handover == SubstitutionHandover::None || rejected_at_endpoint) {
                 OPM_THROW_NOLOG(NumericalProblem, message);
             } else if (verbosity > 0) {
                 OpmLog::debug(message);
