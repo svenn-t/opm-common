@@ -32,10 +32,12 @@
  *        from there instead of assembling it again.
  *
  *        The tests check that the reused Jacobian is exactly the one the
- *        derivative pass would assemble, so the derivatives do not change by
- *        a single bit, and that a Jacobian from any other state is not used:
- *        after the phases are swapped into the other slots, or after the state
- *        moved by one unit in the last place.
+ *        (x, y, L) derivative pass would assemble, so the derivatives do not
+ *        change by a single bit, and that a Jacobian from any other state is
+ *        not used: after the phases are swapped into the other slots, or after
+ *        the state moved by one unit in the last place. Without a reusable
+ *        Jacobian the derivatives come from Michelsen's equations, which agree
+ *        with the (x, y, L) pass to the flash tolerance.
  */
 #include "config.h"
 
@@ -82,8 +84,10 @@ class ExposedPtFlash : public Opm::PTFlash<Scalar, FluidSystem>
 public:
     using Base::NewtonJacobian;
     using Base::compositionJacobian_;
+    using Base::currentSensitivities_;
     using Base::flashScalar_;
     using Base::jacobianState_;
+    using Base::transferSensitivities_;
     using Base::updateDerivatives_;
 };
 using OptionalJacobian = std::optional<ExposedPtFlash::NewtonJacobian>;
@@ -154,6 +158,20 @@ FluidState withDerivatives(const ScalarFluidState& scalar,
     return fs;
 }
 
+// The (x, y, L) derivative pass on a copy of the cell state, with dF/du
+// assembled at the scalar state.
+FluidState currentPass(const ScalarFluidState& scalar, FluidState fs)
+{
+    Dune::FieldVector<Scalar, numComponents> z;
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        z[compIdx] = Opm::getValue(fs.moleFraction(compIdx));
+    }
+    ExposedPtFlash::transferSensitivities_(
+        scalar, ExposedPtFlash::currentSensitivities_(scalar, z, /*eosRegionIdx=*/0, std::nullopt),
+        fs);
+    return fs;
+}
+
 // Bitwise equality of value and derivatives.
 bool identical(const Evaluation& a, const Evaluation& b)
 {
@@ -166,6 +184,30 @@ bool identical(const Evaluation& a, const Evaluation& b)
         }
     }
     return true;
+}
+
+// Agreement of value and derivatives to a relative tolerance, with the
+// pressure derivative scaled by the pressure.
+bool closeFlashDerivatives(const FluidState& a, const FluidState& b, const Scalar tolerance)
+{
+    const Scalar pressure = Opm::getValue(a.pressure(oilPhaseIdx));
+    const auto close = [&](const Evaluation& u, const Evaluation& v) {
+        bool result = u.value() == v.value();
+        for (int i = 0; i < Evaluation::numVars; ++i) {
+            const Scalar scale = i == 0 ? pressure : 1.0;
+            const Scalar du = u.derivative(i) * scale;
+            const Scalar dv = v.derivative(i) * scale;
+            result = result && std::abs(du - dv) <= tolerance * (1.0 + std::abs(dv));
+        }
+        return result;
+    };
+    bool same = close(a.L(), b.L());
+    for (const auto phaseIdx : {oilPhaseIdx, gasPhaseIdx}) {
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            same = same && close(a.moleFraction(phaseIdx, compIdx), b.moleFraction(phaseIdx, compIdx));
+        }
+    }
+    return same;
 }
 
 bool sameFlashDerivatives(const FluidState& a, const FluidState& b)
@@ -279,16 +321,20 @@ BOOST_AUTO_TEST_CASE(ReusedJacobianGivesTheSameDerivatives)
                                                                        /*eosRegionIdx=*/0);
                             BOOST_CHECK(result.newtonJacobian->jacobian == assembled);
                         }
-                        const auto reusing
+                        const auto offered
                             = withDerivatives(result.scalar, result.state, result.newtonJacobian);
-                        const auto assembling
-                            = withDerivatives(result.scalar, result.state, std::nullopt);
-                        BOOST_CHECK(sameFlashDerivatives(reusing, assembling));
+                        const auto assembling = currentPass(result.scalar, result.state);
+                        if (reusable) {
+                            BOOST_CHECK(sameFlashDerivatives(offered, assembling));
+                        } else {
+                            // Michelsen's route.
+                            BOOST_CHECK(closeFlashDerivatives(offered, assembling, 1e-5));
+                        }
 
                         // solve() takes the same path end to end.
                         auto solved = result.state;
                         ExposedPtFlash::solve(solved, method, flashTolerance, /*eosRegionIdx=*/0);
-                        BOOST_CHECK(sameFlashDerivatives(solved, assembling));
+                        BOOST_CHECK(sameFlashDerivatives(solved, offered));
                     }
                 }
             }
@@ -349,5 +395,5 @@ BOOST_AUTO_TEST_CASE(JacobianOfAnotherStateIsNotReused)
     const OptionalJacobian forged = ExposedPtFlash::NewtonJacobian{
         converged.newtonJacobian->jacobian, ExposedPtFlash::jacobianState_(swapped)};
     BOOST_CHECK(!sameFlashDerivatives(withDerivatives(swapped, converged.state, forged),
-                                      withDerivatives(swapped, converged.state, std::nullopt)));
+                                      currentPass(swapped, converged.state)));
 }

@@ -36,6 +36,7 @@
 #include <opm/material/fluidstates/CompositionalFluidState.hpp>
 #include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/densead/Math.hpp>
+#include <opm/material/common/LDLSolve.hpp>
 #include <opm/material/common/MathToolbox.hpp>
 #include <opm/material/common/Valgrind.hpp>
 #include <opm/material/Constants.hpp>
@@ -1126,6 +1127,77 @@ protected:
         return result;
     }
 
+    //! The symmetric matrix \f$B\f$ of Michelsen's equations for the
+    //! two-phase split.
+    struct MichelsenMatrix
+    {
+        //! \f$B_{ij} = a_i \delta_{ij} - 1 + L \hat\Phi^V_{ij} + V \hat\Phi^L_{ij}\f$.
+        ComponentScalarMatrix matrix;
+        //! \f$a_i = z_i / (x_i y_i)\f$.
+        ComponentScalarVector diagonal;
+        //! Whether a component is in the feed.
+        std::array<bool, numComponents> active;
+    };
+
+    /*!
+     * \brief The symmetric matrix \f$B\f$ of Michelsen's equations for the
+     *        split of a unit feed into \f$L\f$ moles of liquid and
+     *        \f$V = 1 - L\f$ moles of vapour, from the \f$\ln \phi\f$
+     *        derivatives of both phases (lnFugacityCoefficients_()).
+     *
+     * With the residual \f$e_i = \ln f_i^V - \ln f_i^L\f$ in the liquid mole
+     * numbers \f$\mathbf n_L\f$ (\f$\mathbf n_V = \mathbf z - \mathbf n_L\f$),
+     * \f$\partial e / \partial \mathbf n_L = -B / (V L)\f$ with
+     *
+     * \f[ B_{ij} = \frac{z_i}{x_i y_i} \delta_{ij} - 1
+     *     + L \hat\Phi^V_{ij} + V \hat\Phi^L_{ij}, \f]
+     *
+     * where \f$\hat\Phi\f$ are the derivatives for one mole of phase. Michelsen
+     * (1982) solves the split with it; Whitson and Brule (2000, Eq. 4.57) write
+     * the last term as \f$\frac{n_V n_L}{n_V + n_L}\f$ times the derivatives in
+     * the actual phase mole numbers, \f$\hat\Phi^V / V\f$ and
+     * \f$\hat\Phi^L / L\f$. \f$B\f$ is \f$L V\f$ times the Hessian of the Gibbs
+     * energy in the liquid mole numbers, and so symmetric, and positive definite
+     * at a stable split. A component absent from the feed gets a unit row and
+     * column.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static MichelsenMatrix michelsenMatrix_(const Scalar L,
+                                            const FlashFluidState& fluid_state,
+                                            const ComponentVector& z,
+                                            const LnFugacityCoefficients& liquid,
+                                            const LnFugacityCoefficients& vapour)
+    {
+        MichelsenMatrix system;
+        system.matrix = 0.;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            system.active[compIdx] = Opm::getValue(z[compIdx]) > 0.;
+            if (!system.active[compIdx]) {
+                system.diagonal[compIdx] = 1.;
+                continue;
+            }
+            const Scalar x = Opm::getValue(fluid_state.moleFraction(oilPhaseIdx, compIdx));
+            const Scalar y = Opm::getValue(fluid_state.moleFraction(gasPhaseIdx, compIdx));
+            system.diagonal[compIdx] = Opm::getValue(z[compIdx]) / (x * y);
+        }
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!system.active[compIdx]) {
+                system.matrix[compIdx][compIdx] = 1.;
+                continue;
+            }
+            for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                if (!system.active[compJIdx]) {
+                    continue;
+                }
+                system.matrix[compIdx][compJIdx] = -1.
+                    + L * vapour.mole_derivative[compIdx][compJIdx]
+                    + (1 - L) * liquid.mole_derivative[compIdx][compJIdx];
+            }
+            system.matrix[compIdx][compIdx] += system.diagonal[compIdx];
+        }
+        return system;
+    }
+
     /*!
      * \brief Newton's method for the two-phase compositions.
      *
@@ -1503,23 +1575,33 @@ protected:
         }
     }
 
+    //! The state variables of the derivative pass: the oil and gas pressures,
+    //! the temperature of a thermal flash, then the overall composition.
+    static constexpr unsigned oilPressureVarIdx = 0;
+    static constexpr unsigned gasPressureVarIdx = 1;
+    static constexpr unsigned temperatureVarIdx = 2;
+    static constexpr unsigned compositionVarOffset = temperatureVarIdx + (isThermal ? 1 : 0);
+    static constexpr std::size_t numStateVariables = compositionVarOffset + numComponents;
+    //! \f$\partial \mathbf u / \partial \mathbf s\f$ of a two-phase result, with
+    //! the rows \f$\mathbf u = (\mathbf x, \mathbf y, L)\f$ and the columns
+    //! \f$\mathbf s = (p_o, p_g, [T,] \mathbf z)\f$.
+    using Sensitivities = Dune::FieldMatrix<Scalar, numFlashUnknowns, numStateVariables>;
+
     /*!
      * \brief Derivatives of a two-phase result by the implicit function theorem.
      *
-     * With the flash residuals \f$F(\mathbf u, \mathbf s) = 0\f$ in the
-     * unknowns \f$\mathbf u = (\mathbf x, \mathbf y, L)\f$ and the state
-     * variables \f$\mathbf s = (p_o, p_g, [T,] \mathbf z)\f$,
+     * The sensitivities \f$\partial \mathbf u / \partial \mathbf s\f$ of the
+     * converged split come from
+     * - currentSensitivities_() when a Newton solve converged at exactly this
+     *   state, so that its Jacobian is reused;
+     * - otherwise michelsenSensitivities_(), and currentSensitivities_() where
+     *   that gives nothing: for a matrix \f$B\f$ that is not positive
+     *   definite, or a clamped fugacity coefficient.
      *
-     * \f[ \frac{\partial \mathbf u}{\partial \mathbf s}
-     *   = - \left( \frac{\partial F}{\partial \mathbf u} \right)^{-1}
-     *       \frac{\partial F}{\partial \mathbf s}, \f]
-     *
-     * and the chain rule through the caller's derivatives of \f$\mathbf s\f$
-     * gives those of \f$\mathbf u\f$. A Newton solve that converged at exactly
-     * this state already assembled \f$\partial F / \partial \mathbf u\f$.
-     * Each phase is at its own pressure, and the two pressures are separate
-     * state variables: a capillary pressure makes their values differ, and
-     * their derivatives need not agree.
+     * The chain rule through the caller's derivatives of \f$\mathbf s\f$ then
+     * gives those of \f$\mathbf u\f$. Each phase is at its own pressure, and
+     * the two pressures are separate state variables: a capillary pressure
+     * makes their values differ, and their derivatives need not agree.
      */
     template <typename FlashFluidStateScalar, typename FluidState>
     static void updateDerivativesTwoPhase_(const FlashFluidStateScalar& fluid_state_scalar,
@@ -1527,21 +1609,47 @@ protected:
                                            const unsigned eosRegionIdx,
                                            const std::optional<NewtonJacobian>& newton_jacobian)
     {
-        using InputEval = typename FluidState::ValueType;
-        using ComponentVector = Dune::FieldVector<InputEval, numComponents>;
-        ComponentVector z;
+        Dune::FieldVector<Scalar, numComponents> z;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-            z[compIdx] = fluid_state.moleFraction(compIdx);
+            z[compIdx] = Opm::getValue(fluid_state.moleFraction(compIdx));
         }
+        const bool reuse_newton_jacobian
+            = newton_jacobian && newton_jacobian->state == jacobianState_(fluid_state_scalar);
+        std::optional<Sensitivities> sensitivities;
+        if (!reuse_newton_jacobian) {
+            sensitivities = michelsenSensitivities_(fluid_state_scalar, z, eosRegionIdx);
+        }
+        if (!sensitivities) {
+            sensitivities
+                = currentSensitivities_(fluid_state_scalar, z, eosRegionIdx, newton_jacobian);
+        }
+        transferSensitivities_(fluid_state_scalar, *sensitivities, fluid_state);
+    }
 
+    /*!
+     * \brief The sensitivities of a two-phase result from the residuals of
+     *        newtonComposition_().
+     *
+     * With the flash residuals \f$F(\mathbf u, \mathbf s) = 0\f$ in the
+     * unknowns \f$\mathbf u = (\mathbf x, \mathbf y, L)\f$ and the state
+     * variables \f$\mathbf s = (p_o, p_g, [T,] \mathbf z)\f$,
+     *
+     * \f[ \frac{\partial \mathbf u}{\partial \mathbf s}
+     *   = - \left( \frac{\partial F}{\partial \mathbf u} \right)^{-1}
+     *       \frac{\partial F}{\partial \mathbf s}. \f]
+     *
+     * A Newton solve that converged at exactly this state already assembled
+     * \f$\partial F / \partial \mathbf u\f$; otherwise compositionJacobian_()
+     * does.
+     */
+    template <typename FlashFluidStateScalar>
+    static Sensitivities currentSensitivities_(const FlashFluidStateScalar& fluid_state_scalar,
+                                               const Dune::FieldVector<Scalar, numComponents>& z,
+                                               const unsigned eosRegionIdx,
+                                               const std::optional<NewtonJacobian>& newton_jacobian)
+    {
         constexpr std::size_t num_equations = numMisciblePhases * numMiscibleComponents + 1;
-        // The oil and gas pressures, the temperature of a thermal flash, then z.
-        constexpr unsigned oil_pressure_idx = 0;
-        constexpr unsigned gas_pressure_idx = 1;
-        constexpr unsigned temperature_idx = 2;
-        constexpr unsigned composition_offset = temperature_idx + (isThermal ? 1 : 0);
-        constexpr std::size_t num_state_variables = composition_offset + numComponents;
-        using StateEval = Opm::DenseAd::Evaluation<double, num_state_variables>;
+        using StateEval = Opm::DenseAd::Evaluation<double, numStateVariables>;
         using StateComponentVector = Dune::FieldVector<StateEval, numComponents>;
         using StateFluidState = Opm::CompositionalFluidState<StateEval, FluidSystem>;
 
@@ -1551,15 +1659,15 @@ protected:
         StateComponentVector state_composition;
         state_derivative_state.setPressure(
             FluidSystem::oilPhaseIdx,
-            StateEval(fluid_state_scalar.pressure(FluidSystem::oilPhaseIdx), oil_pressure_idx));
+            StateEval(fluid_state_scalar.pressure(FluidSystem::oilPhaseIdx), oilPressureVarIdx));
         state_derivative_state.setPressure(
             FluidSystem::gasPhaseIdx,
-            StateEval(fluid_state_scalar.pressure(FluidSystem::gasPhaseIdx), gas_pressure_idx));
+            StateEval(fluid_state_scalar.pressure(FluidSystem::gasPhaseIdx), gasPressureVarIdx));
 
         if constexpr (isThermal) {
             // set the temperature with derivatives
             const StateEval state_temperature
-                = StateEval(fluid_state_scalar.temperature(0), temperature_idx);
+                = StateEval(fluid_state_scalar.temperature(0), temperatureVarIdx);
             state_derivative_state.setTemperature(state_temperature);
         } else {
             // set the temperature as a scalar
@@ -1567,7 +1675,7 @@ protected:
         }
 
         for (unsigned idx = 0; idx < numComponents; ++idx) {
-            state_composition[idx] = StateEval(Opm::getValue(z[idx]), idx + composition_offset);
+            state_composition[idx] = StateEval(z[idx], idx + compositionVarOffset);
         }
         // The converged flash unknowns are constants in this derivative pass.
         for (unsigned idx = 0; idx < numComponents; ++idx) {
@@ -1580,8 +1688,7 @@ protected:
             const auto equilibrium_ratio = fluid_state_scalar.K(idx);
             state_derivative_state.setKvalue(idx, equilibrium_ratio);
         }
-        const auto scalar_liquid_fraction = fluid_state_scalar.L();
-        state_derivative_state.setLvalue(scalar_liquid_fraction);
+        state_derivative_state.setLvalue(fluid_state_scalar.L());
         // Saturations do not enter the flash residual and remain unset here.
         using StateParamCache = typename FluidSystem::template ParameterCache<StateEval>;
         StateParamCache state_param_cache(eosRegionIdx);
@@ -1596,12 +1703,11 @@ protected:
         }
 
         using StateResidual = Dune::FieldVector<Scalar, num_equations>;
-        using StateJacobian = Dune::FieldMatrix<Scalar, num_equations, num_state_variables>;
-        StateJacobian state_jacobian;
+        Sensitivities state_jacobian;
         StateResidual state_residual;
 
         // This gives the state-variable Jacobian dF/ds.
-        assembleNewton_<StateFluidState, StateComponentVector, num_state_variables, num_equations>(
+        assembleNewton_<StateFluidState, StateComponentVector, numStateVariables, num_equations>(
             state_derivative_state, state_composition, state_jacobian, state_residual);
 
         // dF/du, from the Newton solve if it converged at exactly this state.
@@ -1613,33 +1719,192 @@ protected:
 
         // DUNE 2.6 cannot solve directly with a matrix right-hand side, so form
         // the inverse explicitly before multiplying the state Jacobian.
-        // StateJacobian xx;
-        // unknown_jacobian.solve(xx, state_jacobian);
         unknown_jacobian.invert();
         state_jacobian.template leftmultiply<UnknownJacobian>(unknown_jacobian);
-        // state_jacobian now stores (dF/du)^-1 dF/ds; the minus sign is
-        // applied while transferring each sensitivity below.
+        // du/ds = -(dF/du)^-1 dF/ds.
+        state_jacobian *= -1.;
+        return state_jacobian;
+    }
 
-        // Apply du/ds = -(dF/du)^-1 dF/ds, then compose it with the
-        // caller's derivatives of s.
+    //! The relative asymmetry of \f$\hat\Phi\f$ (lnFugacityCoefficients_())
+    //! above which michelsenSensitivities_() leaves the derivatives to
+    //! currentSensitivities_().
+    static constexpr Scalar michelsenSymmetryTolerance = 1e-8;
+
+    /*!
+     * \brief The sensitivities of a two-phase result from Michelsen's
+     *        equations, or nothing where \f$B\f$ is not positive definite or
+     *        \f$\hat\Phi\f$ is not symmetric.
+     *
+     * With the liquid mole numbers \f$\mathbf n_L\f$ as unknowns,
+     * \f$\mathbf n_V = \mathbf z - \mathbf n_L\f$, and the residual
+     * \f$e_i = \ln f_i^V(\mathbf n_V; p_g, T) - \ln f_i^L(\mathbf n_L; p_o, T)\f$,
+     * \f$\partial e / \partial \mathbf n_L = -B / (V L)\f$ with \f$B\f$ from
+     * michelsenMatrix_(). So
+     *
+     * \f[ \frac{\partial \mathbf n_L}{\partial \mathbf s} = B^{-1} R, \qquad
+     *     R = V L \frac{\partial e}{\partial \mathbf s}, \f]
+     *
+     * which takes one \f$L D L^T\f$ factorisation of the \f$N \times N\f$
+     * matrix \f$B\f$, and \f$\ln \phi\f$ with its derivatives in each phase's
+     * own composition and pressure (and the temperature). The columns of
+     * \f$R\f$, for a component \f$i\f$ in the feed, are
+     * - \f$p_o\f$: \f$-V L (\partial \ln \phi_i^L / \partial p + 1 / p_o)\f$;
+     * - \f$p_g\f$: \f$V L (\partial \ln \phi_i^V / \partial p + 1 / p_g)\f$;
+     * - \f$T\f$: \f$V L (\partial \ln \phi_i^V / \partial T - \partial \ln \phi_i^L / \partial T)\f$;
+     * - \f$z_j\f$: \f$L (\delta_{ij} / y_i - 1 + \hat\Phi^V_{ij})\f$.
+     *
+     * Then \f$dL = \sum_i dn_{L,i}\f$, \f$dx_i = (dn_{L,i} - x_i\, dL) / L\f$ and
+     * \f$dy_i = (dz_i - dn_{L,i} - y_i (\sum_j dz_j - dL)) / V\f$.
+     *
+     * A component absent from the feed splits, in a trace amount, by
+     * \f$K_i = \phi_i^L p_o / (\phi_i^V p_g)\f$, so
+     * \f$\partial n_{L,i} / \partial z_i = L / (L + V K_i)\f$; it enters the
+     * rows of the other components through \f$B\f$, and is eliminated from them.
+     *
+     * Along \f$\sum_j dz_j = 0\f$ these are the derivatives of
+     * currentSensitivities_(), up to the flash tolerance; off it they differ,
+     * as here \f$\sum_i x_i = 1\f$ is kept. Callers vary \f$\mathbf z\f$ on the
+     * simplex.
+     *
+     * The symmetric \f$B\f$ needs \f$\hat\Phi\f$ to be the Hessian of a Gibbs
+     * energy. Where CubicEOS clamps a fugacity coefficient, as for a heavy
+     * component in a cold liquid, the flash solves the clamped equations, whose
+     * derivatives only currentSensitivities_() reproduces.
+     */
+    template <typename FlashFluidStateScalar>
+    static std::optional<Sensitivities>
+    michelsenSensitivities_(const FlashFluidStateScalar& fluid_state_scalar,
+                            const Dune::FieldVector<Scalar, numComponents>& z,
+                            const unsigned eosRegionIdx)
+    {
+        const auto liquid
+            = lnFugacityCoefficients_<true>(fluid_state_scalar, oilPhaseIdx, eosRegionIdx);
+        const auto vapour
+            = lnFugacityCoefficients_<true>(fluid_state_scalar, gasPhaseIdx, eosRegionIdx);
+        // Symmetrising a clamped phase's derivatives would change them by up to
+        // half their asymmetry.
+        if (std::max(liquid.relative_asymmetry, vapour.relative_asymmetry)
+            > michelsenSymmetryTolerance) {
+            return std::nullopt;
+        }
+        const Scalar L = Opm::getValue(fluid_state_scalar.L());
+        const Scalar V = 1 - L;
+        const Scalar oil_pressure = Opm::getValue(fluid_state_scalar.pressure(oilPhaseIdx));
+        const Scalar gas_pressure = Opm::getValue(fluid_state_scalar.pressure(gasPhaseIdx));
+        std::array<Scalar, numComponents> x;
+        std::array<Scalar, numComponents> y;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            x[compIdx] = Opm::getValue(fluid_state_scalar.moleFraction(oilPhaseIdx, compIdx));
+            y[compIdx] = Opm::getValue(fluid_state_scalar.moleFraction(gasPhaseIdx, compIdx));
+        }
+
+        const auto system = michelsenMatrix_(L, fluid_state_scalar, z, liquid, vapour);
+
+        using StateMatrix = Dune::FieldMatrix<Scalar, numComponents, numStateVariables>;
+        StateMatrix rhs(0.);
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!system.active[compIdx]) {
+                continue;
+            }
+            auto& row = rhs[compIdx];
+            row[oilPressureVarIdx]
+                = -V * L * (liquid.pressure_derivative[compIdx] + 1 / oil_pressure);
+            row[gasPressureVarIdx]
+                = V * L * (vapour.pressure_derivative[compIdx] + 1 / gas_pressure);
+            if constexpr (isThermal) {
+                row[temperatureVarIdx] = V * L
+                    * (vapour.temperature_derivative[compIdx]
+                       - liquid.temperature_derivative[compIdx]);
+            }
+            for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                row[compositionVarOffset + compJIdx]
+                    = L * (-1. + vapour.mole_derivative[compIdx][compJIdx]);
+            }
+            row[compositionVarOffset + compIdx] += L / y[compIdx];
+        }
+        // An absent component's own row is known; eliminate it from the others,
+        // where B has the entries the unit row and column of michelsenMatrix_()
+        // leave out.
+        for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+            if (system.active[compJIdx]) {
+                continue;
+            }
+            const Scalar equilibrium_ratio
+                = std::exp(liquid.value[compJIdx] - vapour.value[compJIdx]) * oil_pressure
+                / gas_pressure;
+            const Scalar liquid_share = L / (L + V * equilibrium_ratio);
+            rhs[compJIdx][compositionVarOffset + compJIdx] = liquid_share;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (!system.active[compIdx]) {
+                    continue;
+                }
+                const Scalar coupling = -1. + L * vapour.mole_derivative[compIdx][compJIdx]
+                    + V * liquid.mole_derivative[compIdx][compJIdx];
+                rhs[compIdx][compositionVarOffset + compJIdx] -= coupling * liquid_share;
+            }
+        }
+
+        StateMatrix liquid_moles;
+        if (!LDLSolve(system.matrix, liquid_moles, rhs)) {
+            return std::nullopt;
+        }
+
+        Sensitivities sensitivities;
+        constexpr unsigned liquid_fraction_row = 2 * numComponents;
+        for (unsigned varIdx = 0; varIdx < numStateVariables; ++varIdx) {
+            const bool is_composition = varIdx >= compositionVarOffset;
+            Scalar dL = 0.;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                dL += liquid_moles[compIdx][varIdx];
+            }
+            sensitivities[liquid_fraction_row][varIdx] = dL;
+            // The feed grows by one mole in the direction of a composition variable.
+            const Scalar d_feed = is_composition ? 1. : 0.;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Scalar dz = varIdx == compositionVarOffset + compIdx ? 1. : 0.;
+                const Scalar dn = liquid_moles[compIdx][varIdx];
+                sensitivities[compIdx][varIdx] = (dn - x[compIdx] * dL) / L;
+                sensitivities[numComponents + compIdx][varIdx]
+                    = (dz - dn - y[compIdx] * (d_feed - dL)) / V;
+            }
+        }
+        return sensitivities;
+    }
+
+    /*!
+     * \brief Sets \f$\mathbf x\f$, \f$\mathbf y\f$ and \f$L\f$ of the caller's
+     *        state, with the derivatives that \p sensitivities and the caller's
+     *        derivatives of \f$\mathbf s\f$ give by the chain rule.
+     */
+    template <typename FlashFluidStateScalar, typename FluidState>
+    static void transferSensitivities_(const FlashFluidStateScalar& fluid_state_scalar,
+                                       const Sensitivities& sensitivities,
+                                       FluidState& fluid_state)
+    {
+        using InputEval = typename FluidState::ValueType;
         const auto& oil_pressure = fluid_state.pressure(FluidSystem::oilPhaseIdx);
         const auto& gas_pressure = fluid_state.pressure(FluidSystem::gasPhaseIdx);
         // at the moment, the temperature is the same for both phases
         // input_temperature is not used for non-thermal case
         [[maybe_unused]] const auto& input_temperature = fluid_state.temperature(0);
+        std::array<InputEval, numComponents> z;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            z[compIdx] = fluid_state.moleFraction(compIdx);
+        }
         const auto with_derivatives = [&](const Scalar value, const unsigned unknown_idx) {
-            const auto& sensitivity = state_jacobian[unknown_idx];
+            const auto& sensitivity = sensitivities[unknown_idx];
             InputEval result = value;
             for (unsigned idx = 0; idx < InputEval::numVars; ++idx) {
-                double derivative = sensitivity[oil_pressure_idx] * oil_pressure.derivative(idx)
-                    + sensitivity[gas_pressure_idx] * gas_pressure.derivative(idx);
+                double derivative = sensitivity[oilPressureVarIdx] * oil_pressure.derivative(idx)
+                    + sensitivity[gasPressureVarIdx] * gas_pressure.derivative(idx);
                 if constexpr (isThermal) {
-                    derivative += sensitivity[temperature_idx] * input_temperature.derivative(idx);
+                    derivative += sensitivity[temperatureVarIdx] * input_temperature.derivative(idx);
                 }
                 for (unsigned cIdx = 0; cIdx < numComponents; ++cIdx) {
-                    derivative += sensitivity[cIdx + composition_offset] * z[cIdx].derivative(idx);
+                    derivative += sensitivity[cIdx + compositionVarOffset] * z[cIdx].derivative(idx);
                 }
-                result.setDerivative(idx, -derivative);
+                result.setDerivative(idx, derivative);
             }
             return result;
         };
@@ -1657,8 +1922,8 @@ protected:
                 with_derivatives(fluid_state_scalar.moleFraction(FluidSystem::gasPhaseIdx, compIdx),
                                  compIdx + numComponents));
         }
-        fluid_state.setLvalue(with_derivatives(scalar_liquid_fraction, 2 * numComponents));
-    } //end updateDerivativesTwoPhase
+        fluid_state.setLvalue(with_derivatives(fluid_state_scalar.L(), 2 * numComponents));
+    }
 
     /*!
      * \brief A single-phase result: both phases take the mixture composition,
