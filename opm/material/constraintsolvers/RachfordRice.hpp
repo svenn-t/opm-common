@@ -71,7 +71,8 @@ public:
      * \brief The liquid fraction the equilibrium ratios and composition imply.
      *
      * Single-phase states return an endpoint. Two-phase states use Newton,
-     * with bisection fallback when Newton leaves the bracket or stalls. A
+     * with bisection fallback when Newton leaves the bracket or stalls; the
+     * bisection result is polished by Newton steps inside its final bracket. A
      * component without a positive mole fraction is absent, as in PTFlash.
      *
      * \throws std::invalid_argument when the vectors are empty or differ in length.
@@ -304,7 +305,7 @@ private:
     }
 
     /*!
-     * \brief Bisection in the liquid fraction on [0, 1].
+     * \brief Bisection in the liquid fraction on [0, 1], finished by polish().
      *
      * solve() calls it only once g(L = 0) < 0 < g(L = 1), and g increases with
      * L, so the root stays bracketed. Every step halves the interval exactly,
@@ -337,7 +338,7 @@ private:
             // A small residual alone gives no accuracy guarantee near unit
             // ratios. Stop on an exact root or the phase-fraction interval.
             if (gMid == 0 || (Lmax - Lmin) / 2 <= intervalTolerance) {
-                return L;
+                return polish(K, z, compositionTotal, L, Lmin, Lmax, verbosity);
             }
             if (gMid < 0) {
                 Lmin = L;
@@ -345,6 +346,61 @@ private:
                 Lmax = L;
             }
         }
+    }
+
+    /*!
+     * \brief Newton steps on g from the bisection midpoint, inside the final
+     *        bracket [Lmin, Lmax].
+     *
+     * The width test of bisection() bounds the error in L, not in g. Near a
+     * pole of g, as when a present component has a ratio far below the liquid
+     * fraction, g is steep, and an error of 1e-10 in L leaves g well away from
+     * zero. The phase compositions inherit it as mole fractions that do not
+     * sum to one, which sets a floor under the fugacity residual of a flash.
+     * Newton converges quadratically from the narrow bracket. Each step
+     * narrows the bracket by the sign of g, and a step that would leave it ends
+     * the polish, so the result is never worse than the midpoint. Where g is
+     * flat, near unit ratios, the steps stay within the bracket as well.
+     */
+    template <class Vector>
+    static WorkingScalar<Vector> polish(const Vector& K,
+                                        const Vector& z,
+                                        WorkingScalar<Vector> compositionTotal,
+                                        WorkingScalar<Vector> L,
+                                        WorkingScalar<Vector> Lmin,
+                                        WorkingScalar<Vector> Lmax,
+                                        int verbosity)
+    {
+        using field_type = WorkingScalar<Vector>;
+        constexpr int maxSteps = 5;
+        const field_type precision
+            = 10 * std::numeric_limits<typename Vector::field_type>::epsilon();
+
+        for (int step = 0; step < maxSteps; ++step) {
+            const auto [r, negativeSlope] = residual(K, 1 - L, z, compositionTotal);
+            if (r == 0) {
+                break;
+            }
+            if (r < 0) {
+                Lmin = L;
+            } else {
+                Lmax = L;
+            }
+            // Newton in V = 1 - L, as in newton().
+            const field_type next = L - r / negativeSlope;
+            if (!(next > Lmin && next < Lmax)) {
+                break;
+            }
+            const field_type change = std::abs(next - L);
+            L = next;
+            if (verbosity == 3 || verbosity == 4) {
+                OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}", step, r, L));
+            }
+            if (change <= precision * (1 + std::abs(L))) {
+                break;
+            }
+        }
+        return L;
     }
 
     //! \brief Log the converged liquid fraction and hand it back.
