@@ -1003,13 +1003,19 @@ protected:
     using ComponentScalarMatrix = Dune::FieldMatrix<Scalar, numComponents, numComponents>;
 
     //! The logarithmic fugacity coefficients of one phase and their
-    //! derivatives in the phase mole numbers.
+    //! derivatives in the phase mole numbers, and optionally in the state.
     struct LnFugacityCoefficients
     {
         //! \f$\ln \phi_i\f$.
         ComponentScalarVector value;
         //! \f$\hat\Phi_{ij} = \partial \ln \phi_i / \partial n_j\f$ for one mole of phase.
         ComponentScalarMatrix mole_derivative;
+        //! \f$\partial \ln \phi_i / \partial p\f$ in the phase's own pressure, at
+        //! fixed composition; zero unless requested.
+        ComponentScalarVector pressure_derivative{};
+        //! \f$\partial \ln \phi_i / \partial T\f$ at fixed composition; zero
+        //! unless requested from a thermal flash.
+        ComponentScalarVector temperature_derivative{};
     };
 
     /*!
@@ -1031,13 +1037,25 @@ protected:
      * the reduced residual Gibbs energy and so is symmetric; the result is
      * symmetrised to remove round-off. For a phase of \f$N\f$ moles the
      * derivatives are \f$\hat\Phi / N\f$.
+     *
+     * With \p withStateDerivatives, the phase's pressure (and, in a thermal
+     * flash, the temperature) are further variables, which gives
+     * \f$\partial \ln \phi_i / \partial p\f$ (and \f$\partial T\f$) at
+     * fixed composition, including the volume shift. Michelsen's iteration
+     * does without them.
      */
-    template <class FlashFluidState>
+    template <bool withStateDerivatives = false, class FlashFluidState>
     static LnFugacityCoefficients lnFugacityCoefficients_(const FlashFluidState& fluid_state,
                                                           const unsigned phaseIdx,
                                                           const unsigned eosRegionIdx)
     {
-        using CompositionEval = DenseAd::Evaluation<Scalar, numComponents>;
+        constexpr bool withTemperature = withStateDerivatives && isThermal;
+        // The mole fractions, then the phase pressure and the temperature.
+        constexpr int pressureIdx = numComponents;
+        constexpr int temperatureIdx = numComponents + 1;
+        constexpr int numVariables
+            = numComponents + (withStateDerivatives ? 1 : 0) + (withTemperature ? 1 : 0);
+        using CompositionEval = DenseAd::Evaluation<Scalar, numVariables>;
         CompositionalFluidState<CompositionEval, FluidSystem> composition_state;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             for (unsigned misciblePhaseIdx = 0; misciblePhaseIdx < numMisciblePhases;
@@ -1054,10 +1072,22 @@ protected:
         }
         for (unsigned misciblePhaseIdx = 0; misciblePhaseIdx < numMisciblePhases;
              ++misciblePhaseIdx) {
-            composition_state.setPressure(
-                misciblePhaseIdx, Opm::getValue(fluid_state.pressure(misciblePhaseIdx)));
+            const Scalar phase_pressure = Opm::getValue(fluid_state.pressure(misciblePhaseIdx));
+            if constexpr (withStateDerivatives) {
+                composition_state.setPressure(misciblePhaseIdx,
+                                              misciblePhaseIdx == phaseIdx
+                                                  ? CompositionEval(phase_pressure, pressureIdx)
+                                                  : CompositionEval(phase_pressure));
+            } else {
+                composition_state.setPressure(misciblePhaseIdx, phase_pressure);
+            }
         }
-        composition_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
+        const Scalar state_temperature = Opm::getValue(fluid_state.temperature(0));
+        if constexpr (withTemperature) {
+            composition_state.setTemperature(CompositionEval(state_temperature, temperatureIdx));
+        } else {
+            composition_state.setTemperature(state_temperature);
+        }
 
         using ParamCache = typename FluidSystem::template ParameterCache<CompositionEval>;
         ParamCache param_cache(eosRegionIdx);
@@ -1072,6 +1102,14 @@ protected:
             for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
                 mole_fraction_derivative[compIdx][compJIdx]
                     = ln_fugacity_coefficient.derivative(compJIdx);
+            }
+            if constexpr (withStateDerivatives) {
+                result.pressure_derivative[compIdx]
+                    = ln_fugacity_coefficient.derivative(pressureIdx);
+            }
+            if constexpr (withTemperature) {
+                result.temperature_derivative[compIdx]
+                    = ln_fugacity_coefficient.derivative(temperatureIdx);
             }
         }
 

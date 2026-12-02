@@ -86,16 +86,44 @@ public:
     using Base::substitutionSlowRatio;
 };
 
-// Methane, propane and eicosane from their pure-component data.
+class ExposedThermalPtFlash : public Opm::PTFlash<Scalar, FluidSystem, true>
+{
+    using Base = Opm::PTFlash<Scalar, FluidSystem, true>;
+
+public:
+    using Base::lnFugacityCoefficients_;
+};
+
+// Methane, propane and eicosane from their pure-component data, with an
+// optional volume shift of propane.
+void addComponents(const Scalar propaneVolumeShift = 0.)
+{
+    using CompParam = typename FluidSystem::ComponentParam;
+    FluidSystem::init();
+    FluidSystem::addComponent(CompParam{"C1", 16.043, 190.56, 45.99e5, 0.0986, 0.0115});
+    FluidSystem::addComponent(
+        CompParam{"C3", 44.097, 369.83, 42.48e5, 0.2000, 0.1523, propaneVolumeShift});
+    FluidSystem::addComponent(CompParam{"C20", 282.55, 768.0, 11.6e5, 1.17, 0.907});
+}
+
 struct Fixture
 {
     Fixture()
     {
-        using CompParam = typename FluidSystem::ComponentParam;
-        FluidSystem::init();
-        FluidSystem::addComponent(CompParam{"C1", 16.043, 190.56, 45.99e5, 0.0986, 0.0115});
-        FluidSystem::addComponent(CompParam{"C3", 44.097, 369.83, 42.48e5, 0.2000, 0.1523});
-        FluidSystem::addComponent(CompParam{"C20", 282.55, 768.0, 11.6e5, 1.17, 0.907});
+        addComponents();
+    }
+};
+
+// The fluid with a volume shift of propane, for the length of one test.
+struct ShiftedPropane
+{
+    ShiftedPropane()
+    {
+        addComponents(0.1);
+    }
+    ~ShiftedPropane()
+    {
+        addComponents();
     }
 };
 
@@ -358,6 +386,75 @@ BOOST_AUTO_TEST_CASE(MoleDerivativesMatchFiniteDifferences)
                     BOOST_CHECK_SMALL(derivative - finiteDifference,
                                       1e-6 * (1. + std::abs(derivative)));
                 }
+            }
+        }
+    }
+}
+
+// With the state derivatives requested, d ln(phi)/dp in the phase's own pressure
+// matches central differences, including the volume shift, and the values and
+// mole derivatives are those of the default.
+BOOST_FIXTURE_TEST_CASE(PressureDerivativesMatchFiniteDifferences, ShiftedPropane)
+{
+    BOOST_REQUIRE(FluidSystem::volumeShift(1, 0) != 0.);
+    // Unequal phase pressures: each phase depends on its own only.
+    auto fs = makeState(liquid, vapour);
+    fs.setPressure(FluidSystem::gasPhaseIdx, 1.01 * pressure);
+    for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+        const auto plain = ExposedPtFlash::lnFugacityCoefficients_(fs, phaseIdx, 0);
+        const auto withState = ExposedPtFlash::lnFugacityCoefficients_<true>(fs, phaseIdx, 0);
+        const Scalar phasePressure = fs.pressure(phaseIdx);
+        const Scalar step = 1e-6 * phasePressure;
+        auto plus = fs;
+        auto minus = fs;
+        plus.setPressure(phaseIdx, phasePressure + step);
+        minus.setPressure(phaseIdx, phasePressure - step);
+        const auto lnPhiPlus = ExposedPtFlash::lnFugacityCoefficients_(plus, phaseIdx, 0);
+        const auto lnPhiMinus = ExposedPtFlash::lnFugacityCoefficients_(minus, phaseIdx, 0);
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            BOOST_TEST_CONTEXT("phase " << phaseIdx << ", component " << compIdx) {
+                const Scalar finiteDifference
+                    = (lnPhiPlus.value[compIdx] - lnPhiMinus.value[compIdx]) / (2 * step);
+                const Scalar derivative = withState.pressure_derivative[compIdx];
+                // Relative to the scale of 1/p, the size of d ln(f)/dp.
+                BOOST_CHECK_SMALL((derivative - finiteDifference) * phasePressure, 1e-7);
+                BOOST_CHECK_CLOSE(withState.value[compIdx], plain.value[compIdx], 1e-12);
+                BOOST_CHECK_EQUAL(withState.temperature_derivative[compIdx], 0.);
+                BOOST_CHECK_EQUAL(plain.pressure_derivative[compIdx], 0.);
+                for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                    const Scalar expected = plain.mole_derivative[compIdx][compJIdx];
+                    BOOST_CHECK_SMALL(withState.mole_derivative[compIdx][compJIdx] - expected,
+                                      1e-12 * (1. + std::abs(expected)));
+                }
+            }
+        }
+    }
+}
+
+// A thermal flash also gets d ln(phi)/dT, which matches central differences.
+BOOST_FIXTURE_TEST_CASE(TemperatureDerivativesMatchFiniteDifferences, ShiftedPropane)
+{
+    const auto fs = makeState(liquid, vapour);
+    constexpr Scalar step = 1e-6 * temperature;
+    auto plus = fs;
+    auto minus = fs;
+    plus.setTemperature(temperature + step);
+    minus.setTemperature(temperature - step);
+    for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+        const auto withState
+            = ExposedThermalPtFlash::lnFugacityCoefficients_<true>(fs, phaseIdx, 0);
+        const auto isothermal = ExposedPtFlash::lnFugacityCoefficients_<true>(fs, phaseIdx, 0);
+        const auto lnPhiPlus = ExposedThermalPtFlash::lnFugacityCoefficients_(plus, phaseIdx, 0);
+        const auto lnPhiMinus = ExposedThermalPtFlash::lnFugacityCoefficients_(minus, phaseIdx, 0);
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            BOOST_TEST_CONTEXT("phase " << phaseIdx << ", component " << compIdx) {
+                const Scalar finiteDifference
+                    = (lnPhiPlus.value[compIdx] - lnPhiMinus.value[compIdx]) / (2 * step);
+                const Scalar derivative = withState.temperature_derivative[compIdx];
+                // Relative to the scale of 1/T.
+                BOOST_CHECK_SMALL((derivative - finiteDifference) * temperature, 1e-7);
+                BOOST_CHECK_CLOSE(withState.pressure_derivative[compIdx],
+                                  isothermal.pressure_derivative[compIdx], 1e-10);
             }
         }
     }
