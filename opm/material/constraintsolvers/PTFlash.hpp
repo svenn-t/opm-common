@@ -2034,12 +2034,16 @@ protected:
     //! Interior iterations before the rate of an Adaptive handover is used;
     //! the first ones can still be dominated by the start.
     static constexpr int substitutionMinIterations = 2;
+    // The next three are tuned with a standalone flash benchmark of seven fluids
+    // (two to seven components), cold and warm starts: the time depended mostly
+    // on the remaining-steps limit, with a flat optimum from about 20 up, and
+    // little on the ratio; caps below 20 were slower.
     //! Residual ratio \f$q_k = r_k / r_{k-1}\f$ at or above which substitution
     //! counts as stalling.
-    static constexpr Scalar substitutionSlowRatio = 0.8;
+    static constexpr Scalar substitutionSlowRatio = 0.9;
     //! Predicted remaining substitution iterations above which a few
     //! quadratically converging Newton steps are cheaper.
-    static constexpr Scalar substitutionMaxRemaining = 4;
+    static constexpr Scalar substitutionMaxRemaining = 20;
     //! Iterations after which an Adaptive handover happens in any case.
     static constexpr int substitutionHandoverCap = 30;
 
