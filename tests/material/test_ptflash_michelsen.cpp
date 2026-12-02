@@ -458,6 +458,33 @@ BOOST_AUTO_TEST_CASE(DerivativesMatchNewton)
     }
 }
 
+// A lean gas whose trace of eicosane drops out as a liquid fraction of about
+// 1e-3. Every method converges and finds the split of the (x, y, L) Newton
+// method, which carries L as an unknown. Successive substitution and
+// Michelsen's method get L from the Rachford-Rice equation, which is steep
+// at these states, and used to stall just above the tolerance when its
+// root was found by bisection alone.
+BOOST_AUTO_TEST_CASE(LeanGasConverges)
+{
+    constexpr Composition leanGas{0.98, 0.0195, 0.0005};
+    constexpr Scalar T = 360.;
+    int twoPhaseStates = 0;
+    for (Scalar pBar = 10.; pBar <= 200.; pBar += 5.) {
+        const auto fs = makeFeedState(leanGas, pBar * 1e5, pBar * 1e5, T);
+        const auto reference = flash(fs, PTFlashMethod::Newton);
+        twoPhaseStates += reference.singlePhase ? 0 : 1;
+        for (const auto method : {PTFlashMethod::Ssi, PTFlashMethod::SsiNewton,
+                                  PTFlashMethod::Michelsen, PTFlashMethod::SsiMichelsen}) {
+            BOOST_TEST_CONTEXT("p = " << pBar << " bar, " << Opm::ptFlashMethodToString(method)) {
+                Split split;
+                BOOST_REQUIRE_NO_THROW(split = flash(fs, method));
+                checkSameSplit(split, reference, 1e-6);
+            }
+        }
+    }
+    BOOST_CHECK_GE(twoPhaseStates, 20);
+}
+
 // Ratios with no interior Rachford-Rice root leave the two-phase region,
 // which Michelsen's method reports without changing the caller's K and L.
 BOOST_AUTO_TEST_CASE(LeavingTheTwoPhaseRegionThrows)

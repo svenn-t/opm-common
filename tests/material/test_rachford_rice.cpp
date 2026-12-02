@@ -178,6 +178,30 @@ BOOST_AUTO_TEST_CASE(BisectionFallback)
     BOOST_CHECK_CLOSE_FRACTION(Opm::RachfordRice::solve(K, z), 0.9543616156283405, 1e-9);
 }
 
+// A lean gas near its dew point: the heavy component has K far below the
+// liquid fraction, so g has a pole next to the root and is steep there.
+// Bisection bounds the error in L by its interval width, but there an error
+// of 1e-10 in L leaves g, and with it the sum of the liquid mole fractions,
+// about 2.5e-8 from its value at the root. Newton steps inside the final
+// bracket remove that error.
+BOOST_AUTO_TEST_CASE(SteepResidualNearThePole)
+{
+    const Dune::FieldVector<double, 3> K {2.7449470886966703, 0.5530337381798518,
+                                          4.800078320143634e-05};
+    const Dune::FieldVector<double, 3> z {0.98, 0.0195, 0.0005};
+
+    const double L = Opm::RachfordRice::solve(K, z);
+    BOOST_REQUIRE(L > 0 && L < 1);
+    double liquidSum = 0;
+    double vapourSum = 0;
+    for (std::size_t i = 0; i < K.size(); ++i) {
+        liquidSum += z[i] / (L + (1 - L) * K[i]);
+        vapourSum += K[i] * z[i] / (L + (1 - L) * K[i]);
+    }
+    BOOST_CHECK_SMALL(liquidSum - 1, 1e-12);
+    BOOST_CHECK_SMALL(vapourSum - 1, 1e-12);
+}
+
 BOOST_AUTO_TEST_CASE(FloatBisectionFallback)
 {
     const Dune::FieldVector<float, 3> K {0.001f, 0.1f, 100.0f};
