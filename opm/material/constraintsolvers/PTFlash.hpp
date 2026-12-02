@@ -976,6 +976,156 @@ protected:
             && trivialSolutionMeasure_(equilibrium_ratios) < trivialSolutionTolerance;
     }
 
+    using ComponentScalarVector = Dune::FieldVector<Scalar, numComponents>;
+    using ComponentScalarMatrix = Dune::FieldMatrix<Scalar, numComponents, numComponents>;
+
+    //! The logarithmic fugacity coefficients of one phase and their
+    //! derivatives in the phase mole numbers, and optionally in the state.
+    struct LnFugacityCoefficients
+    {
+        //! \f$\ln \phi_i\f$.
+        ComponentScalarVector value;
+        //! \f$\hat\Phi_{ij} = \partial \ln \phi_i / \partial n_j\f$ for one mole of phase.
+        ComponentScalarMatrix mole_derivative;
+        //! \f$\partial \ln \phi_i / \partial p\f$ in the phase's own pressure, at
+        //! fixed composition; zero unless requested.
+        ComponentScalarVector pressure_derivative{};
+        //! \f$\partial \ln \phi_i / \partial T\f$ at fixed composition; zero
+        //! unless requested from a thermal flash.
+        ComponentScalarVector temperature_derivative{};
+        //! \f$\max_{ij} |\hat\Phi_{ij} - \hat\Phi_{ji}| / (1 + \max_{ij} |\hat\Phi_{ij}|)\f$
+        //! before symmetrisation: round-off for a cubic equation of state, but
+        //! of order one where a fugacity coefficient is clamped to its bounds.
+        Scalar relative_asymmetry = 0.;
+    };
+
+    /*!
+     * \brief \f$\ln \phi_i\f$ of one phase and its derivatives in the phase
+     *        mole numbers, at the phase's pressure and composition.
+     *
+     * Automatic differentiation in the mole fractions gives
+     * \f$g_{ij} = \partial \ln \phi_i / \partial x_j\f$, all \f$x_j\f$ taken as
+     * independent. With \f$x = n / N\f$, the derivative in the mole numbers of
+     * one mole of phase (\f$N = 1\f$) is
+     *
+     * \f[ \hat\Phi_{ij} = \frac{\partial \ln \phi_i}{\partial n_j}
+     *   = g_{ij} - \sum_k x_k g_{ik}. \f]
+     *
+     * This requires that the equation of state does not renormalise the mole
+     * fractions it is given, which holds for CubicEOS. The volume shift
+     * multiplies \f$\phi_i\f$ by a factor that does not depend on composition,
+     * so it does not change \f$\hat\Phi\f$. \f$\hat\Phi\f$ is the Hessian of
+     * the reduced residual Gibbs energy and so is symmetric; the result is
+     * symmetrised to remove round-off. CubicEOS clamps \f$\phi_i\f$ to a
+     * range, which a heavy component in a cold liquid can reach; the clamped
+     * \f$\ln \phi_i\f$ has no composition derivatives, \f$\hat\Phi\f$ is
+     * then not symmetric, and relative_asymmetry reports it. For a phase of \f$N\f$ moles the
+     * derivatives are \f$\hat\Phi / N\f$.
+     *
+     * With \p withStateDerivatives, the phase's pressure (and, in a thermal
+     * flash, the temperature) are further variables, which gives
+     * \f$\partial \ln \phi_i / \partial p\f$ (and \f$\partial T\f$) at
+     * fixed composition, including the volume shift.
+     */
+    template <bool withStateDerivatives = false, class FlashFluidState>
+    static LnFugacityCoefficients lnFugacityCoefficients_(const FlashFluidState& fluid_state,
+                                                          const unsigned phaseIdx,
+                                                          const unsigned eosRegionIdx)
+    {
+        constexpr bool withTemperature = withStateDerivatives && isThermal;
+        // The mole fractions, then the phase pressure and the temperature.
+        constexpr int pressureIdx = numComponents;
+        constexpr int temperatureIdx = numComponents + 1;
+        constexpr int numVariables
+            = numComponents + (withStateDerivatives ? 1 : 0) + (withTemperature ? 1 : 0);
+        using CompositionEval = DenseAd::Evaluation<Scalar, numVariables>;
+        CompositionalFluidState<CompositionEval, FluidSystem> composition_state;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            for (unsigned misciblePhaseIdx = 0; misciblePhaseIdx < numMisciblePhases;
+                 ++misciblePhaseIdx) {
+                const Scalar mole_fraction
+                    = Opm::getValue(fluid_state.moleFraction(misciblePhaseIdx, compIdx));
+                // Only the mole fractions of the requested phase are variables.
+                composition_state.setMoleFraction(misciblePhaseIdx,
+                                                  compIdx,
+                                                  misciblePhaseIdx == phaseIdx
+                                                      ? CompositionEval(mole_fraction, compIdx)
+                                                      : CompositionEval(mole_fraction));
+            }
+        }
+        for (unsigned misciblePhaseIdx = 0; misciblePhaseIdx < numMisciblePhases;
+             ++misciblePhaseIdx) {
+            const Scalar phase_pressure = Opm::getValue(fluid_state.pressure(misciblePhaseIdx));
+            if constexpr (withStateDerivatives) {
+                composition_state.setPressure(misciblePhaseIdx,
+                                              misciblePhaseIdx == phaseIdx
+                                                  ? CompositionEval(phase_pressure, pressureIdx)
+                                                  : CompositionEval(phase_pressure));
+            } else {
+                composition_state.setPressure(misciblePhaseIdx, phase_pressure);
+            }
+        }
+        const Scalar state_temperature = Opm::getValue(fluid_state.temperature(0));
+        if constexpr (withTemperature) {
+            composition_state.setTemperature(CompositionEval(state_temperature, temperatureIdx));
+        } else {
+            composition_state.setTemperature(state_temperature);
+        }
+
+        using ParamCache = typename FluidSystem::template ParameterCache<CompositionEval>;
+        ParamCache param_cache(eosRegionIdx);
+        param_cache.updatePhase(composition_state, phaseIdx);
+
+        LnFugacityCoefficients result;
+        ComponentScalarMatrix mole_fraction_derivative;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const CompositionEval ln_fugacity_coefficient = log(FluidSystem::fugacityCoefficient(
+                composition_state, param_cache, phaseIdx, compIdx));
+            result.value[compIdx] = ln_fugacity_coefficient.value();
+            for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                mole_fraction_derivative[compIdx][compJIdx]
+                    = ln_fugacity_coefficient.derivative(compJIdx);
+            }
+            if constexpr (withStateDerivatives) {
+                result.pressure_derivative[compIdx]
+                    = ln_fugacity_coefficient.derivative(pressureIdx);
+            }
+            if constexpr (withTemperature) {
+                result.temperature_derivative[compIdx]
+                    = ln_fugacity_coefficient.derivative(temperatureIdx);
+            }
+        }
+
+        // Project the mole-fraction derivatives onto the mole numbers.
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            Scalar composition_weighted = 0.;
+            for (unsigned compKIdx = 0; compKIdx < numComponents; ++compKIdx) {
+                composition_weighted += Opm::getValue(fluid_state.moleFraction(phaseIdx, compKIdx))
+                    * mole_fraction_derivative[compIdx][compKIdx];
+            }
+            for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                result.mole_derivative[compIdx][compJIdx]
+                    = mole_fraction_derivative[compIdx][compJIdx] - composition_weighted;
+            }
+        }
+        Scalar asymmetry = 0.;
+        Scalar largest = 0.;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            largest = std::max(largest, std::abs(result.mole_derivative[compIdx][compIdx]));
+            for (unsigned compJIdx = compIdx + 1; compJIdx < numComponents; ++compJIdx) {
+                const Scalar upper = result.mole_derivative[compIdx][compJIdx];
+                const Scalar lower = result.mole_derivative[compJIdx][compIdx];
+                asymmetry = std::max(asymmetry, std::abs(upper - lower));
+                largest = std::max({largest, std::abs(upper), std::abs(lower)});
+                const Scalar symmetric = 0.5 * (upper + lower);
+                result.mole_derivative[compIdx][compJIdx] = symmetric;
+                result.mole_derivative[compJIdx][compIdx] = symmetric;
+            }
+        }
+        result.relative_asymmetry = asymmetry / (1. + largest);
+        return result;
+    }
+
     /*!
      * \brief Newton's method for the two-phase compositions.
      *

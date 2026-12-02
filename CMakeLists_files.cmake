@@ -735,6 +735,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_fluidsystems.cpp
   tests/material/test_h2brinepvt.cpp
   tests/material/test_immiscibleflash.cpp
+  tests/material/test_ldl_solve.cpp
   tests/material/test_materialstates.cpp
   tests/material/test_mixture_enthalpy.cpp
   tests/material/test_ncpflash.cpp
@@ -1368,6 +1369,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/common/GpuTableHelpers.hpp
   opm/material/common/HasMemberGeneratorMacros.hpp
   opm/material/common/IntervalTabulated2DFunction.hpp
+  opm/material/common/LDLSolve.hpp
   opm/material/common/MathToolbox.hpp
   opm/material/common/Means.hpp
   opm/material/common/PolynomialUtils.hpp
