@@ -37,6 +37,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <opm/common/Exceptions.hpp>
+#include <opm/common/OpmLog/OpmLog.hpp>
+#include <opm/common/OpmLog/StreamLog.hpp>
 #include <opm/material/constraintsolvers/PTFlash.hpp>
 #include <opm/material/constraintsolvers/PTFlashMethod.hpp>
 #include <opm/material/constraintsolvers/RachfordRice.hpp>
@@ -50,6 +52,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -200,6 +207,80 @@ ComponentVector michelsenResidual(const ComponentVector& lnK,
     Scalar L = Opm::RachfordRice::solve(K, z);
     ExposedPtFlash::computeLiquidVapor_(fs, L, K, z);
     return ExposedPtFlash::assembleMichelsen_(L, fs, z, 0).residual;
+}
+
+// One run of michelsenNewtonComposition_() from given ratios, with its
+// iteration log (verbosity 2) parsed.
+struct MichelsenRun
+{
+    bool converged = false;
+    Scalar L = 0.;
+    ComponentVector K;
+    std::vector<Scalar> gibbsEnergy;
+    std::vector<Scalar> alpha;
+    std::vector<char> stepType;
+};
+
+MichelsenRun runMichelsen(ScalarFluidState fs, const Composition& feedComposition,
+                          const ComponentVector& startK)
+{
+    auto buffer = std::make_shared<std::ostringstream>();
+    Opm::OpmLog::addBackend("MICHELSEN_RUN",
+                            std::make_shared<Opm::StreamLog>(*buffer, Opm::Log::MessageType::Debug));
+    MichelsenRun run;
+    const ComponentVector z = toVector(feedComposition);
+    run.K = startK;
+    run.L = Opm::RachfordRice::solve(run.K, z);
+    try {
+        ExposedPtFlash::michelsenNewtonComposition_(run.K, run.L, fs, z, 1e-8, 0, 2);
+        run.converged = true;
+    }
+    catch (const Opm::NumericalProblem&) {
+        run.converged = false;
+    }
+    Opm::OpmLog::removeBackend("MICHELSEN_RUN");
+
+    // Iteration lines: iteration, step, residual, G, L, alpha, type.
+    std::istringstream lines(buffer->str());
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        int iteration;
+        Scalar step, residual, gibbsEnergy, liquidFraction, alpha;
+        char type;
+        if (fields >> iteration >> step >> residual >> gibbsEnergy >> liquidFraction >> alpha >> type) {
+            run.gibbsEnergy.push_back(gibbsEnergy);
+            run.alpha.push_back(alpha);
+            run.stepType.push_back(type);
+        }
+    }
+    return run;
+}
+
+// Whether two splits are the same, possibly with the phase labels swapped.
+bool sameSplitUpToLabels(const Scalar L, const ComponentVector& K, const Split& reference)
+{
+    const auto sameRatios = [&](const Scalar sign) {
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (std::abs(std::log(K[compIdx]) - sign * std::log(reference.K[compIdx])) > 1e-5) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return (std::abs(L - reference.L) < 1e-6 && sameRatios(1.))
+        || (std::abs(L - (1 - reference.L)) < 1e-6 && sameRatios(-1.));
+}
+
+// Wilson ratios raised to a power: below one they approach the trivial
+// solution, above one they overshoot.
+ComponentVector wilsonRatiosToThePower(const ScalarFluidState& fs, const Scalar power)
+{
+    ComponentVector K;
+    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+        K[compIdx] = std::pow(fs.wilsonK_(compIdx, 0), power);
+    }
+    return K;
 }
 
 } // anonymous namespace
@@ -500,4 +581,90 @@ BOOST_AUTO_TEST_CASE(LeavingTheTwoPhaseRegionThrows)
         BOOST_CHECK_EQUAL(K[compIdx], allAboveOne[compIdx]);
     }
     BOOST_CHECK_EQUAL(L, 0.5);
+}
+
+// From the square of the Wilson ratios, the full Newton step at this lean
+// gas leaves the two-phase region (the split has L = 6e-5). The line search
+// shortens it, where the method used to give up.
+BOOST_AUTO_TEST_CASE(OvershootNearAPhaseBoundaryConverges)
+{
+    constexpr Composition leanGas{0.98, 0.0195, 0.0005};
+    const auto fs = makeFeedState(leanGas, 220e5, 220e5, 340.);
+    const auto reference = flash(fs, PTFlashMethod::SsiNewton, 1e-10);
+    BOOST_REQUIRE(!reference.singlePhase);
+
+    const auto run = runMichelsen(fs, leanGas, wilsonRatiosToThePower(fs, 2.));
+    BOOST_REQUIRE(run.converged);
+    BOOST_CHECK(sameSplitUpToLabels(run.L, run.K, reference));
+    BOOST_CHECK(std::find_if(run.alpha.begin() + 1, run.alpha.end(),
+                             [](const Scalar alpha) { return alpha < 1.; })
+                != run.alpha.end());
+}
+
+// Ratios near the trivial solution, where B is often not positive definite
+// at the start. Every run either finds the split of ssi+newton (possibly with
+// the phases swapped) or throws; the reduced Gibbs energy never rises by more
+// than the allowance along the way. Without the safeguards, the runs that
+// converged on these grids were 32 and 0 (feed, Wilson^0.2 and ^0.05) and 16
+// and 0 (rich feed); with them, 77, 25, 37 and 12.
+BOOST_AUTO_TEST_CASE(NearTrivialStartsAreSafe)
+{
+    struct Grid
+    {
+        Composition z;
+        Scalar T0, T1, p0Bar, p1Bar;
+        Scalar power;
+        int minimumConverged;
+    };
+    constexpr Composition richFeed{0.5, 0.4, 0.1};
+    const Grid grids[] = {
+        {feed, 280., 520., 10., 400., 0.2, 70},
+        {feed, 280., 520., 10., 400., 0.05, 20},
+        {richFeed, 300., 480., 10., 300., 0.2, 35},
+        {richFeed, 300., 480., 10., 300., 0.05, 10},
+    };
+    int substitutionSteps = 0;
+    int shortenedSteps = 0;
+    for (const auto& grid : grids) {
+        int converged = 0;
+        for (Scalar T = grid.T0; T <= grid.T1; T += 40.) {
+            for (Scalar pBar = grid.p0Bar; pBar <= grid.p1Bar; pBar += 20.) {
+                const auto fs = makeFeedState(grid.z, pBar * 1e5, pBar * 1e5, T);
+                std::optional<Split> reference;
+                try {
+                    reference = flash(fs, PTFlashMethod::SsiNewton, 1e-10);
+                }
+                catch (const Opm::NumericalProblem&) {
+                }
+                if (!reference || reference->singlePhase) {
+                    continue;
+                }
+                const ComponentVector startK = wilsonRatiosToThePower(fs, grid.power);
+                const Scalar startL = Opm::RachfordRice::solve(startK, toVector(grid.z));
+                if (!(startL > 0. && startL < 1.)) {
+                    continue;
+                }
+                BOOST_TEST_CONTEXT("Wilson^" << grid.power << ", p = " << pBar << " bar, T = "
+                                             << T << " K") {
+                    const auto run = runMichelsen(fs, grid.z, startK);
+                    if (run.converged) {
+                        ++converged;
+                        BOOST_CHECK(sameSplitUpToLabels(run.L, run.K, *reference));
+                    }
+                    for (std::size_t idx = 1; idx < run.gibbsEnergy.size(); ++idx) {
+                        const Scalar previous = run.gibbsEnergy[idx - 1];
+                        BOOST_CHECK_LE(run.gibbsEnergy[idx],
+                                       previous + 1e-12 * (1. + std::abs(previous)));
+                        substitutionSteps += run.stepType[idx] == 'S' ? 1 : 0;
+                        shortenedSteps += run.alpha[idx] < 1. ? 1 : 0;
+                    }
+                }
+            }
+        }
+        BOOST_TEST_MESSAGE("Wilson^" << grid.power << ": " << converged << " runs converged");
+        BOOST_CHECK_GE(converged, grid.minimumConverged);
+    }
+    // Both safeguards were exercised.
+    BOOST_CHECK_GT(substitutionSteps, 0);
+    BOOST_CHECK_GT(shortenedSteps, 0);
 }

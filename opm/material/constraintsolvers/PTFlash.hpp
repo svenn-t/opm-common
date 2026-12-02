@@ -1091,8 +1091,19 @@ protected:
         return result;
     }
 
-    //! Iteration limit of michelsenNewtonComposition_().
+    //! Limit on the accepted steps of michelsenNewtonComposition_().
     static constexpr int michelsenMaxIterations = 50;
+    //! Trial points per line search, at step fractions 1, 1/2, ..., 1/32.
+    static constexpr int michelsenMaxTrials = 6;
+    //! Substitution steps in a row, taken where \f$B\f$ is not positive
+    //! definite or the Newton direction has no acceptable step, before
+    //! michelsenNewtonComposition_() gives up.
+    static constexpr int michelsenMaxSubstitutionSteps = 10;
+    //! Rise in the reduced Gibbs energy, relative to \f$1 + |G|\f$, that a
+    //! trial point may show and still be accepted. Near the solution the
+    //! decrease of a full step, about \f$\|e\|^2\f$, is below the round-off
+    //! in \f$G\f$.
+    static constexpr Scalar michelsenGibbsAllowance = 1e-12;
 
     //! The linear system of one iteration of michelsenNewtonComposition_().
     struct MichelsenSystem
@@ -1105,6 +1116,8 @@ protected:
         ComponentScalarVector diagonal;
         //! Whether a component is in the feed; the others keep \f$K_i = 1\f$.
         std::array<bool, numComponents> active;
+        //! The reduced Gibbs energy of the split, \f$G / RT\f$ per mole of feed.
+        Scalar gibbs_energy;
     };
 
     /*!
@@ -1135,6 +1148,15 @@ protected:
      * \f$e_i = 0\f$, a unit row and column in \f$B\f$, and \f$a_i = 1\f$, so
      * that the system keeps its size and the step leaves it alone.
      *
+     * The reduced Gibbs energy, relative to the pure components at the
+     * liquid pressure,
+     *
+     * \f[ \frac{G}{RT} = \sum_i \left[ L x_i \ln(x_i \phi_i^L)
+     *     + V y_i \ln\frac{y_i \phi_i^V p^V}{p^L} \right], \f]
+     *
+     * has the gradient \f$-e\f$ in the liquid mole numbers. The reference
+     * keeps it of order one, so its round-off stays small.
+     *
      * \pre The compositions in \p fluid_state are those computeLiquidVapor_()
      *      gives for \p L, at an interior Rachford-Rice root.
      */
@@ -1152,6 +1174,7 @@ protected:
 
         MichelsenSystem system;
         system.matrix = 0.;
+        system.gibbs_energy = 0.;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             system.active[compIdx] = Opm::getValue(z[compIdx]) > 0.;
             if (!system.active[compIdx]) {
@@ -1161,9 +1184,13 @@ protected:
             }
             const Scalar x = Opm::getValue(fluid_state.moleFraction(oilPhaseIdx, compIdx));
             const Scalar y = Opm::getValue(fluid_state.moleFraction(gasPhaseIdx, compIdx));
-            system.residual[compIdx] = std::log(y / x) + vapour.value[compIdx]
-                - liquid.value[compIdx] + ln_pressure_ratio;
+            const Scalar ln_liquid_fugacity = std::log(x) + liquid.value[compIdx];
+            const Scalar ln_vapour_fugacity
+                = std::log(y) + vapour.value[compIdx] + ln_pressure_ratio;
+            system.residual[compIdx] = ln_vapour_fugacity - ln_liquid_fugacity;
             system.diagonal[compIdx] = Opm::getValue(z[compIdx]) / (x * y);
+            system.gibbs_energy
+                += L * x * ln_liquid_fugacity + (1 - L) * y * ln_vapour_fugacity;
         }
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             if (!system.active[compIdx]) {
@@ -1183,30 +1210,93 @@ protected:
         return system;
     }
 
+    //! An iterate of michelsenNewtonComposition_(): the liquid fraction and
+    //! the system at it.
+    struct MichelsenPoint
+    {
+        Scalar L;
+        MichelsenSystem system;
+    };
+
+    /*!
+     * \brief The split of \p K and the system of Michelsen's method there,
+     *        with the phase compositions written to \p fluid_state.
+     *
+     * \return Nothing, with the reason in \p rejection, when \p K has no
+     *         interior Rachford-Rice root, the phases coincide, or the
+     *         equation of state or the residual is not finite there.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static std::optional<MichelsenPoint> evaluateMichelsen_(const ComponentVector& K,
+                                                            FlashFluidState& fluid_state,
+                                                            const ComponentVector& z,
+                                                            const unsigned eosRegionIdx,
+                                                            std::string& rejection)
+    {
+        try {
+            ComponentVector ratios = K;
+            const Scalar L = Opm::getValue(RachfordRice::solve(ratios, z, 0));
+            if (!(L > 0. && L < 1.)) {
+                rejection = fmt::format("no interior Rachford-Rice root (L = {})", L);
+                return std::nullopt;
+            }
+            typename FlashFluidState::ValueType composition_L = L;
+            computeLiquidVapor_(fluid_state, composition_L, ratios, z);
+            if (phasesCoincide_(fluid_state)) {
+                rejection = "the phases coincide";
+                return std::nullopt;
+            }
+            auto system = assembleMichelsen_(L, fluid_state, z, eosRegionIdx);
+            if (!std::isfinite(system.residual.two_norm())
+                || !std::isfinite(system.gibbs_energy)) {
+                rejection = "the residual or the Gibbs energy is not finite";
+                return std::nullopt;
+            }
+            return MichelsenPoint{L, system};
+        }
+        catch (const NumericalProblem& error) {
+            rejection = error.what();
+            return std::nullopt;
+        }
+    }
+
     /*!
      * \brief Michelsen's Newton method for the two-phase compositions, in the
      *        logarithms of the equilibrium ratios.
      *
      * Following Michelsen (1982) as given by Whitson and Brulé (2000,
-     * Eqs. 4.52-4.60), each iteration solves the Rachford-Rice equation for
-     * \f$L\f$ at the current \f$K\f$, computes the phase compositions,
-     * assembles \f$e\f$ and \f$B\f$ with assembleMichelsen_(), and stops when
-     * \f$\|e\|_2\f$ is below \p tolerance. Otherwise the Newton step
-     * \f$J \beta = -e\f$ with \f$J = B A^{-1}\f$ is
+     * Eqs. 4.52-4.60), each iterate solves the Rachford-Rice equation for
+     * \f$L\f$ at the current \f$K\f$, computes the phase compositions, and
+     * assembles \f$e\f$, \f$B\f$ and the reduced Gibbs energy \f$G\f$ with
+     * assembleMichelsen_(). It stops when \f$\|e\|_2\f$ is below \p tolerance.
+     * Otherwise the Newton step \f$J \beta = -e\f$ with \f$J = B A^{-1}\f$ is
      *
      * \f[ \beta = \Delta \ln K = -A B^{-1} e, \f]
      *
      * with \f$B^{-1} e\f$ from an \f$L D L^T\f$ factorisation, and \f$A\f$
      * applied as \f$(A w)_i = a_i w_i - \sum_j w_j\f$, so it is never inverted.
      *
-     * The method throws instead of steering an iterate back: when \f$L\f$
-     * leaves \f$(0, 1)\f$ (there \f$L V \le 0\f$ and \f$B\f$ is no Hessian, so
-     * a negative flash is left to substitution), when the phases coincide,
-     * when \f$B\f$ is not positive definite, and when it does not converge.
-     * The caller's \p K and \p L change only on convergence, so a fallback
-     * can restart from them.
+     * The precautions that Whitson and Brulé call for near phase boundaries:
+     * - \f$B\f$ is \f$L V\f$ times the Hessian of \f$G\f$ in the liquid mole
+     *   numbers, so the Newton step lowers \f$G\f$ where \f$B\f$ is positive
+     *   definite. A line search tries the step fractions 1, 1/2, ..., 1/32 and
+     *   accepts the first trial point with an interior Rachford-Rice root,
+     *   distinct phases and a \f$G\f$ that has not risen by more than
+     *   michelsenGibbsAllowance. Steps that overshoot the two-phase region,
+     *   as near a phase boundary, are shortened.
+     * - Where \f$B\f$ is not positive definite, as near the trivial solution,
+     *   or no step fraction along the Newton direction is acceptable, the
+     *   method takes the substitution step \f$\beta = -e\f$ through the same
+     *   line search. With \f$A\f$ positive definite inside the two-phase
+     *   region, that step also lowers \f$G\f$.
      *
-     * \return The number of Newton steps taken.
+     * It throws when the start has no interior root or coincident phases,
+     * after michelsenMaxSubstitutionSteps substitution steps in a row, when
+     * neither direction has an acceptable trial point, and after
+     * michelsenMaxIterations steps. The caller's \p K and \p L change only on convergence, so a
+     * fallback can restart from them.
+     *
+     * \return The number of accepted steps.
      * \throws NumericalProblem when the method fails.
      */
     template <class FlashFluidState, class ComponentVector>
@@ -1218,88 +1308,147 @@ protected:
                                            const unsigned eosRegionIdx,
                                            const int verbosity)
     {
-        ComponentVector trial_K = K;
+        ComponentVector current_K = K;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             if (!(Opm::getValue(z[compIdx]) > 0.)) {
-                trial_K[compIdx] = 1.;
+                current_K[compIdx] = 1.;
             }
         }
-        if (verbosity == 2 || verbosity == 4) {
-            OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}", "Iteration", "Norm2(step)", "Norm2(Residual)"));
+        std::string rejection;
+        auto current = evaluateMichelsen_(current_K, fluid_state, z, eosRegionIdx, rejection);
+        if (!current) {
+            OPM_THROW_NOLOG(NumericalProblem,
+                            fmt::format("Michelsen's Newton method cannot start: {}", rejection));
+        }
+        const bool log_iterations = verbosity == 2 || verbosity == 4;
+        if (log_iterations) {
+            OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}{:>18}{:>16}{:>10}{:>6}",
+                                      "Iteration", "Norm2(step)", "Norm2(Residual)",
+                                      "G", "L", "alpha", "type"));
         }
 
+        int substitution_steps = 0;
+        int rejected_trials = 0;
         Scalar step_norm = 0.;
+        Scalar alpha = 0.;
+        char step_type = '-';
         for (int iteration = 0; iteration <= michelsenMaxIterations; ++iteration) {
-            const Scalar trial_L = Opm::getValue(RachfordRice::solve(trial_K, z, 0));
-            if (!(trial_L > 0. && trial_L < 1.)) {
-                OPM_THROW_NOLOG(NumericalProblem,
-                                fmt::format("Michelsen's Newton method left the two-phase "
-                                            "region with L = {} at iteration {}",
-                                            trial_L,
-                                            iteration));
-            }
-            typename FlashFluidState::ValueType composition_L = trial_L;
-            computeLiquidVapor_(fluid_state, composition_L, trial_K, z);
-            if (phasesCoincide_(fluid_state)) {
-                OPM_THROW_NOLOG(NumericalProblem,
-                                fmt::format("Michelsen's Newton method reached coincident "
-                                            "phases at iteration {}",
-                                            iteration));
-            }
-
-            const auto system = assembleMichelsen_(trial_L, fluid_state, z, eosRegionIdx);
-            const Scalar residual_norm = system.residual.two_norm();
-            if (verbosity == 2 || verbosity == 4) {
-                OpmLog::debug(fmt::format("{:>10}{:>16.6e}{:>16.6e}", iteration, step_norm, residual_norm));
-            }
-            if (!std::isfinite(residual_norm)) {
-                OPM_THROW_NOLOG(NumericalProblem,
-                                fmt::format("Michelsen's Newton method has a non-finite "
-                                            "residual at iteration {}",
-                                            iteration));
+            const Scalar residual_norm = current->system.residual.two_norm();
+            const Scalar gibbs_energy = current->system.gibbs_energy;
+            if (log_iterations) {
+                OpmLog::debug(fmt::format("{:>10}{:>16.6e}{:>16.6e}{:>18.10e}{:>16.10g}{:>10.4g}{:>6}",
+                                          iteration, step_norm, residual_norm,
+                                          gibbs_energy, current->L, alpha, step_type));
             }
             if (residual_norm < tolerance) {
                 if (!phaseCompositionsArePhysical_(fluid_state)) {
                     OPM_THROW_NOLOG(NumericalProblem,
                                     fmt::format("Michelsen's Newton method converged to a "
                                                 "non-physical composition with L = {}",
-                                                trial_L));
+                                                current->L));
                 }
-                K = trial_K;
-                L = trial_L;
+                K = current_K;
+                L = current->L;
                 for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                     fluid_state.setKvalue(compIdx, K[compIdx]);
                 }
                 fluid_state.setLvalue(L);
+                if (verbosity >= 1) {
+                    OpmLog::debug(fmt::format("Michelsen's Newton method converged in {} steps "
+                                              "with {} rejected trial points",
+                                              iteration, rejected_trials));
+                }
                 return iteration;
             }
             if (iteration == michelsenMaxIterations) {
                 break;
             }
 
+            // Line search on the reduced Gibbs energy along a direction in ln K.
+            const Scalar allowance = michelsenGibbsAllowance * (1 + std::abs(gibbs_energy));
+            std::optional<MichelsenPoint> trial;
+            ComponentVector trial_K = current_K;
+            ComponentScalarVector direction(0.);
+            const auto line_search = [&](const ComponentScalarVector& search_direction) {
+                alpha = 1.;
+                for (int trialIdx = 0; trialIdx < michelsenMaxTrials; ++trialIdx) {
+                    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        trial_K[compIdx]
+                            = current_K[compIdx] * std::exp(alpha * search_direction[compIdx]);
+                    }
+                    trial = evaluateMichelsen_(trial_K, fluid_state, z, eosRegionIdx, rejection);
+                    if (trial && trial->system.gibbs_energy <= gibbs_energy + allowance) {
+                        return true;
+                    }
+                    if (trial) {
+                        rejection = fmt::format("the Gibbs energy rose from {} to {}",
+                                                gibbs_energy, trial->system.gibbs_energy);
+                        trial.reset();
+                    }
+                    ++rejected_trials;
+                    if (verbosity >= 3) {
+                        OpmLog::debug(fmt::format("Michelsen trial point at alpha = {} "
+                                                  "rejected: {}",
+                                                  alpha, rejection));
+                    }
+                    alpha /= 2;
+                }
+                return false;
+            };
+            const auto take_substitution_step = [&]() {
+                if (++substitution_steps > michelsenMaxSubstitutionSteps) {
+                    OPM_THROW_NOLOG(NumericalProblem,
+                                    fmt::format("Michelsen's Newton method needed more than {} "
+                                                "substitution steps in a row, at iteration {} "
+                                                "with L = {}",
+                                                michelsenMaxSubstitutionSteps,
+                                                iteration,
+                                                current->L));
+                }
+                step_type = 'S';
+                direction = current->system.residual;
+                direction *= -1.;
+                return line_search(direction);
+            };
+
+            // The Newton direction where B is positive definite. Where it is
+            // not, or where no step fraction along it is acceptable, the
+            // substitution direction, which lowers G as well.
+            const auto& system = current->system;
             ComponentScalarVector solution;
-            if (!LDLSolve(system.matrix, solution, system.residual)) {
+            bool accepted = false;
+            if (LDLSolve(system.matrix, solution, system.residual)) {
+                Scalar solution_sum = 0.;
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    if (system.active[compIdx]) {
+                        solution_sum += solution[compIdx];
+                    }
+                }
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    if (system.active[compIdx]) {
+                        direction[compIdx]
+                            = -(system.diagonal[compIdx] * solution[compIdx] - solution_sum);
+                    }
+                }
+                step_type = 'N';
+                accepted = line_search(direction);
+                if (accepted) {
+                    substitution_steps = 0;
+                }
+            }
+            if (!accepted) {
+                accepted = take_substitution_step();
+            }
+            if (!accepted) {
                 OPM_THROW_NOLOG(NumericalProblem,
-                                fmt::format("Michelsen's Newton method met a matrix B that is "
-                                            "not positive definite at iteration {} with L = {}",
+                                fmt::format("Michelsen's Newton method found no acceptable "
+                                            "trial point at iteration {}: {}",
                                             iteration,
-                                            trial_L));
+                                            rejection));
             }
-            Scalar solution_sum = 0.;
-            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                if (system.active[compIdx]) {
-                    solution_sum += solution[compIdx];
-                }
-            }
-            ComponentScalarVector step(0.);
-            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                if (system.active[compIdx]) {
-                    step[compIdx]
-                        = -(system.diagonal[compIdx] * solution[compIdx] - solution_sum);
-                    trial_K[compIdx] *= std::exp(step[compIdx]);
-                }
-            }
-            step_norm = step.two_norm();
+            step_norm = alpha * direction.two_norm();
+            current_K = trial_K;
+            current = std::move(trial);
         }
         OPM_THROW_NOLOG(NumericalProblem,
                         fmt::format("Michelsen's Newton method did not converge within {} "
