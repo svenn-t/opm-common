@@ -29,6 +29,7 @@
 
 #include <opm/common/utility/DemangledType.hpp>
 
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
@@ -198,6 +199,44 @@ public:
      */
     static constexpr std::optional<Scalar> omegaB(unsigned /*compIdx*/, unsigned /*eosRegionIdx*/)
     { return std::nullopt; }
+
+    /*!
+     * \brief Whether a component is H2O, the component with the
+     *        Soreide-Whitson alpha function.
+     *
+     * \copydoc Doxygen::compIdxParam
+     */
+    static bool isWaterComponent(unsigned /*compIdx*/)
+    {
+        throw std::runtime_error(not_implemented("isWaterComponent"));
+    }
+
+    /*!
+     * \brief The coefficients \f$a_1\f$, \f$a_2\f$ and \f$a_3\f$ of the
+     *        Soreide-Whitson alpha function of H2O.
+     */
+    static std::array<Scalar, 3> waterAlphaCoefficients()
+    {
+        throw std::runtime_error(not_implemented("waterAlphaCoefficients"));
+    }
+
+    /*!
+     * \brief The interaction coefficient of two components in the aqueous
+     *        phase of the Soreide-Whitson variant of Peng-Robinson.
+     *
+     * \param comp1Idx Component 1 index
+     * \param comp2Idx Component 2 index
+     * \param eosRegionIdx The reservoir EOS region.
+     * \param temperature The temperature [K].
+     */
+    template <class Evaluation>
+    static Evaluation aqueousInteractionCoefficient(unsigned /*comp1Idx*/,
+                                                    unsigned /*comp2Idx*/,
+                                                    unsigned /*eosRegionIdx*/,
+                                                    const Evaluation& /*temperature*/)
+    {
+        throw std::runtime_error(not_implemented("aqueousInteractionCoefficient"));
+    }
 
     /*!
      * \brief Initialize the fluid system's static parameters

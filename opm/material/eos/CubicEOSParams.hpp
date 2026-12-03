@@ -33,6 +33,7 @@
 #include <opm/input/eclipse/EclipseState/Compositional/CompositionalConfig.hpp>
 
 #include <opm/material/eos/PRParams.hpp>
+#include <opm/material/eos/PRSWParams.hpp>
 #include <opm/material/eos/RKParams.hpp>
 #include <opm/material/eos/SRKParams.hpp>
 
@@ -54,6 +55,7 @@ class CubicEOSParams
     using PR = Opm::PRParams<Scalar, FluidSystem>;
     using RK = Opm::RKParams<Scalar, FluidSystem>;
     using SRK = Opm::SRKParams<Scalar, FluidSystem>;
+    using PRSW = Opm::PRSWParams<Scalar, FluidSystem>;
 
 public:
 
@@ -103,7 +105,7 @@ public:
         }
 
         // Update Aij
-        updateACache_();
+        updateACache_(temperature);
 
     }
 
@@ -206,6 +208,8 @@ public:
             case EOSType::PRCORR:
             case EOSType::PR:
                 return PR::calcm1();
+            case EOSType::PRSW:
+                return PRSW::calcm1();
             case EOSType::RK:
                 return RK::calcm1();
             case EOSType::SRK:
@@ -221,6 +225,8 @@ public:
             case EOSType::PRCORR:
             case EOSType::PR:
                 return PR::calcm2();
+            case EOSType::PRSW:
+                return PRSW::calcm2();
             case EOSType::RK:
                 return RK::calcm2();
             case EOSType::SRK:
@@ -241,16 +247,28 @@ protected:
     unsigned eosRegionIdx_{0};
 
 private:
-    void updateACache_()
+    void updateACache_(Scalar temperature)
     {
         for (unsigned compIIdx = 0; compIIdx < numComponents; ++ compIIdx) {
-            for (unsigned compJIdx = 0; compJIdx < numComponents; ++ compJIdx) {
+            for (unsigned compJIdx = 0; compJIdx <= compIIdx; ++ compJIdx) {
                 // interaction coefficient as given in SPE5
-                Scalar Psi = FluidSystem::interactionCoefficient(compIIdx, compJIdx, eosRegionIdx_);
+                const Scalar Psi = isAqueousPhase_()
+                    ? FluidSystem::aqueousInteractionCoefficient(compIIdx, compJIdx,
+                                                                 eosRegionIdx_, temperature)
+                    : FluidSystem::interactionCoefficient(compIIdx, compJIdx, eosRegionIdx_);
 
                 aCache_[compIIdx][compJIdx] = sqrt(Ai(compIIdx) * Ai(compJIdx)) * (1 - Psi);
+                aCache_[compJIdx][compIIdx] = aCache_[compIIdx][compJIdx];
             }
         }
+    }
+
+    //! The liquid phase of the Soreide-Whitson variant is aqueous and has its
+    //! own interaction coefficients.
+    bool isAqueousPhase_() const
+    {
+        return (EosType_ == EOSType::PRSW)
+            && (phaseIdx == static_cast<unsigned>(FluidSystem::oilPhaseIdx));
     }
 
     Scalar OmegaA_(Scalar temperature, unsigned compIdx)
@@ -260,6 +278,8 @@ private:
                 return PR::calcOmegaA(temperature, compIdx, eosRegionIdx_, /*modified=*/true);
             case EOSType::PR:
                 return PR::calcOmegaA(temperature, compIdx, eosRegionIdx_, /*modified=*/false);
+            case EOSType::PRSW:
+                return PRSW::calcOmegaA(temperature, compIdx, eosRegionIdx_);
             case EOSType::RK:
                 return RK::calcOmegaA(temperature, compIdx, eosRegionIdx_);
             case EOSType::SRK:
@@ -275,6 +295,8 @@ private:
             case EOSType::PRCORR:
             case EOSType::PR:
                 return PR::calcOmegaB();
+            case EOSType::PRSW:
+                return PRSW::calcOmegaB();
             case EOSType::RK:
                 return RK::calcOmegaB();
             case EOSType::SRK:
@@ -291,6 +313,8 @@ private:
         case EOSType::PRCORR:
         case EOSType::PR:
             return PR::omegaA();
+        case EOSType::PRSW:
+            return PRSW::omegaA();
         case EOSType::RK:
             return RK::omegaA();
         case EOSType::SRK:
