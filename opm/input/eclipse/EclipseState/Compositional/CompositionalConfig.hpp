@@ -20,10 +20,12 @@
 #ifndef OPM_COMPOSITIONALCONFIG_HPP
 #define OPM_COMPOSITIONALCONFIG_HPP
 
+#include <opm/input/eclipse/EclipseState/Tables/EzrokhiTable.hpp>
 #include <opm/input/eclipse/Units/Units.hpp>
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,7 +41,9 @@ public:
         PRCORR,     // Peng-Robinson modified
         RK,         // Redlich-Kwong
         SRK,        // Soave-Redlich-Kwong
-        ZJ          // Zudkevitch-Joffe-Redlich-Kwong
+        ZJ,         // Zudkevitch-Joffe-Redlich-Kwong
+        PRSW        // Peng-Robinson with the Soreide-Whitson modifications of
+                    // GASWAT; set by the option, not by the EOS keyword
     };
 
     static EOSType eosTypeFromString(const std::string& str);
@@ -85,6 +89,59 @@ public:
             serializer(omega_a);
             serializer(omega_b);
             serializer(parachors);
+        }
+    };
+
+    /*!
+     * \brief Input of the GASWAT option: gas and aqueous phases described
+     *        by the Peng-Robinson equation of state with the modifications of
+     *        Soreide and Whitson, and H2O as a component.
+     *
+     * Values the deck does not give are left empty, since their defaults
+     * depend on the salinity, the acentric factors and the temperature; the
+     * fluid system evaluates them.
+     */
+    struct GasWatProps {
+        //! Component index of H2O in CNAMES.
+        int water_component = -1;
+        //! Component indices of N2, CO2 and H2S, which have their own default
+        //! aqueous-phase interaction coefficients; -1 for an absent component.
+        int nitrogen_component = -1;
+        int carbon_dioxide_component = -1;
+        int hydrogen_sulfide_component = -1;
+
+        //! Salt concentration from SALINITY as a molality [mol/kg].
+        double salinity = 0.0;
+
+        //! AQCOEF: coefficients A1, A2 and A3 of the alpha function of H2O.
+        std::array<std::optional<double>, 3> alpha_coefficients{};
+
+        //! BICAQ1, BICAQ2 and BICAQ3: the coefficients bq1, bq2 and bq3 of the
+        //! aqueous-phase interaction coefficients, each a lower triangle in the
+        //! layout of BIC, or empty when the keyword is absent.
+        std::array<std::vector<std::optional<double>>, 3> aqueous_interaction{};
+
+        //! DENAQA and VISCAQA: the Ezrokhi coefficients of every component,
+        //! by CNAMES name, for each reservoir EOS region.  Empty when the
+        //! keyword is absent.  Ezrokhi's correction sums over the dissolved
+        //! components only, so those of H2O are not used.
+        std::vector<EzrokhiTable> density_coefficients;
+        std::vector<EzrokhiTable> viscosity_coefficients;
+
+        bool operator==(const GasWatProps& other) const = default;
+
+        template<class Serializer>
+        void serializeOp(Serializer& serializer)
+        {
+            serializer(water_component);
+            serializer(nitrogen_component);
+            serializer(carbon_dioxide_component);
+            serializer(hydrogen_sulfide_component);
+            serializer(salinity);
+            serializer(alpha_coefficients);
+            serializer(aqueous_interaction);
+            serializer(density_coefficients);
+            serializer(viscosity_coefficients);
         }
     };
 
@@ -145,6 +202,11 @@ public:
 
     std::size_t numComps() const;
 
+    //! \brief Whether the compositional GASWAT option is active.
+    bool gasWat() const;
+    //! \brief The GASWAT input; throws when the option is not active.
+    const GasWatProps& gasWatProps() const;
+
     template<class Serializer>
     void serializeOp(Serializer& serializer)
     {
@@ -156,6 +218,7 @@ public:
         serializer(surface_props);
         serializer(lbc_coefficients);
         serializer(li_correlation_factors);
+        serializer(gaswat_props);
     }
 
 private:
@@ -180,6 +243,8 @@ private:
 
     // One set of properties for each surface condition EOS region
     std::vector<EOSProps> surface_props;
+
+    std::optional<GasWatProps> gaswat_props;
 };
 
 }

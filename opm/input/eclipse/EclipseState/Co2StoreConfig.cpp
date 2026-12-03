@@ -29,6 +29,8 @@
 #include <opm/input/eclipse/Parser/ParserKeywords/A.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/C.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/D.hpp>
+#include <opm/input/eclipse/Parser/ParserKeywords/G.hpp>
+#include <opm/input/eclipse/Parser/ParserKeywords/H.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/S.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/T.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/V.hpp>
@@ -123,13 +125,20 @@ namespace Opm {
             }
         }
 
-        // DENAQA and VISCAQA
+        // DENAQA and VISCAQA.  A compositional GASWAT run, without CO2STORE or
+        // H2STORE, gives coefficients for its own components, which
+        // CompositionalConfig reads.
+        const bool compositional_gaswat = deck.hasKeyword<ParserKeywords::GASWAT>()
+            && deck.hasKeyword<ParserKeywords::COMPS>()
+            && !deck.hasKeyword<ParserKeywords::CO2STORE>()
+            && !deck.hasKeyword<ParserKeywords::CO2STOR>()
+            && !deck.hasKeyword<ParserKeywords::H2STORE>();
         const Tabdims tabdims{deck};
         const std::size_t num_eos_res = tabdims.getNumEosRes();
-        if (props_section.hasKeyword<ParserKeywords::DENAQA>()) {
+        if (!compositional_gaswat && props_section.hasKeyword<ParserKeywords::DENAQA>()) {
             initEzrokhiTable(deck, "DENAQA", num_eos_res, cnames, denaqa_tables);
         }
-        if (props_section.hasKeyword<ParserKeywords::VISCAQA>()) {
+        if (!compositional_gaswat && props_section.hasKeyword<ParserKeywords::VISCAQA>()) {
             initEzrokhiTable(deck, "VISCAQA", num_eos_res, cnames, viscaqa_tables);
         }
 

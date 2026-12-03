@@ -1,0 +1,17 @@
+{
+  "name": "BICAQ2",
+  "description": "GASWAT: coefficient bq2 of the aqueous-phase binary interaction coefficients, k = bq1 + bq2 Tr + bq3 Tr^2, as a lower triangle in the layout of BIC. Defaulted entries keep the Soreide-Whitson defaults.",
+  "sections": [
+    "PROPS"
+  ],
+  "size": 1,
+  "items": [
+    {
+      "name": "DATA",
+      "value_type": "DOUBLE",
+      "size_type": "ALL",
+      "dimension": "1",
+      "default": 0
+    }
+  ]
+}

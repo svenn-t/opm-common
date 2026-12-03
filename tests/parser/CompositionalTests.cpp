@@ -23,6 +23,7 @@ along with OPM.  If not, see <http://www.gnu.org/licenses/>.
 #include <opm/common/OpmLog/StreamLog.hpp>
 #include <opm/common/utility/OpmInputError.hpp>
 #include <opm/input/eclipse/Deck/Deck.hpp>
+#include <opm/input/eclipse/EclipseState/Co2StoreConfig.hpp>
 #include <opm/input/eclipse/EclipseState/Compositional/CompositionalConfig.hpp>
 #include <opm/input/eclipse/EclipseState/EclipseState.hpp>
 #include <opm/input/eclipse/EclipseState/Runspec.hpp>
@@ -30,9 +31,11 @@ along with OPM.  If not, see <http://www.gnu.org/licenses/>.
 #include <opm/input/eclipse/Parser/Parser.hpp>
 #include <opm/input/eclipse/Units/UnitSystem.hpp>
 
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1866,6 +1869,293 @@ BOOST_AUTO_TEST_CASE(FactliTest)
         const auto construct = [&]() { CompositionalConfig config{deck, runspec}; };
         BOOST_CHECK_THROW(construct(), OpmInputError);
     }
+}
+
+
+Deck createGasWatDeck(const std::string& runspec_extra,
+                      const std::string& cnames,
+                      const std::string& props_extra)
+{
+    return Parser{}.parseString(R"(
+RUNSPEC
+
+METRIC
+
+DIMENS
+ 4 1 1 /
+
+GASWAT
+
+COMPS
+3 /
+
+TABDIMS
+8* 2 /
+
+)" + runspec_extra + R"(
+PROPS
+
+CNAMES
+)" + cnames + R"(
+
+EOS
+PR /
+PR /
+
+)" + props_extra + R"(
+END
+)");
+}
+
+std::optional<double> getAqueous(const CompositionalConfig::GasWatProps& props,
+                                 const std::size_t coefficient,
+                                 const std::size_t pair)
+{
+    return props.aqueous_interaction[coefficient][pair];
+}
+
+BOOST_AUTO_TEST_CASE(GasWatDefaults)
+{
+    const Deck deck = createGasWatDeck("", "'C1' 'CO2' 'H2O' /", "");
+    const Runspec runspec{deck};
+    const CompositionalConfig comp_config{deck, runspec};
+
+    BOOST_CHECK(runspec.gasWat());
+    BOOST_CHECK(runspec.compositional());
+    BOOST_CHECK(runspec.phases().active(Phase::GAS));
+    BOOST_CHECK(runspec.phases().active(Phase::WATER));
+    BOOST_CHECK(!runspec.phases().active(Phase::OIL));
+
+    BOOST_REQUIRE(comp_config.gasWat());
+
+    // Peng-Robinson becomes its Soreide-Whitson variant in every region.
+    using EOSType = CompositionalConfig::EOSType;
+    BOOST_CHECK(comp_config.eosType(0) == EOSType::PRSW);
+    BOOST_CHECK(comp_config.eosType(1) == EOSType::PRSW);
+    BOOST_CHECK(comp_config.eosTypeSurf(0) == EOSType::PRSW);
+    BOOST_CHECK_EQUAL(CompositionalConfig::eosTypeToString(EOSType::PRSW), "PRSW");
+    BOOST_CHECK_CLOSE(comp_config.omegaA(0)[2], 0.457235529, 1.e-10);
+
+    const auto& props = comp_config.gasWatProps();
+
+    BOOST_CHECK_EQUAL(props.water_component, 2);
+    BOOST_CHECK_EQUAL(props.carbon_dioxide_component, 1);
+    BOOST_CHECK_EQUAL(props.nitrogen_component, -1);
+    BOOST_CHECK_EQUAL(props.hydrogen_sulfide_component, -1);
+
+    // Everything else is left to the defaults of the fluid system.
+    BOOST_CHECK_EQUAL(props.salinity, 0.0);
+    for (const auto& coefficient : props.alpha_coefficients) {
+        BOOST_CHECK(!coefficient.has_value());
+    }
+    for (const auto& coefficients : props.aqueous_interaction) {
+        BOOST_CHECK(coefficients.empty());
+    }
+    BOOST_CHECK(props.density_coefficients.empty());
+    BOOST_CHECK(props.viscosity_coefficients.empty());
+}
+
+BOOST_AUTO_TEST_CASE(GasWatKeywords)
+{
+    constexpr double tolerance = 1.e-10;
+
+    const Deck deck = createGasWatDeck("OIL\nWATER\nGAS\n",
+                                       "'N2' 'H2O' 'H2S' /",
+                                       R"(
+SALINITY
+ 1.5 /
+
+AQCOEF
+ 1* 0.98 /
+
+BICAQ1
+ 0.1
+ 1* 0.2 /
+
+BICAQ3
+ 1* 1* 0.3 /
+
+DENAQA
+ 1 2 3   4 5 6   7 8 9 /
+ /
+
+VISCAQA
+ 0.1 0.2 0.3 1* 0.5 /
+ /
+)");
+    const Runspec runspec{deck};
+    const CompositionalConfig comp_config{deck, runspec};
+
+    // GASWAT ignores the phase keywords.
+    BOOST_CHECK(runspec.gasWat());
+    BOOST_CHECK(!runspec.phases().active(Phase::OIL));
+
+    const auto& props = comp_config.gasWatProps();
+    BOOST_CHECK_EQUAL(props.water_component, 1);
+    BOOST_CHECK_EQUAL(props.nitrogen_component, 0);
+    BOOST_CHECK_EQUAL(props.hydrogen_sulfide_component, 2);
+    BOOST_CHECK_EQUAL(props.carbon_dioxide_component, -1);
+
+    BOOST_CHECK_CLOSE(props.salinity, 1.5, tolerance);
+
+    BOOST_CHECK(!props.alpha_coefficients[0].has_value());
+    BOOST_REQUIRE(props.alpha_coefficients[1].has_value());
+    BOOST_CHECK_CLOSE(*props.alpha_coefficients[1], 0.98, tolerance);
+    BOOST_CHECK(!props.alpha_coefficients[2].has_value());
+
+    // Lower triangle in the layout of BIC: (2,1), (3,1), (3,2).  Defaulted
+    // entries, and those the keyword does not reach, stay empty.
+    BOOST_REQUIRE_EQUAL(props.aqueous_interaction[0].size(), 3U);
+    BOOST_CHECK_CLOSE(*getAqueous(props, 0, 0), 0.1, tolerance);
+    BOOST_CHECK(!getAqueous(props, 0, 1).has_value());
+    BOOST_CHECK_CLOSE(*getAqueous(props, 0, 2), 0.2, tolerance);
+    BOOST_CHECK(props.aqueous_interaction[1].empty());
+    BOOST_REQUIRE_EQUAL(props.aqueous_interaction[2].size(), 3U);
+    BOOST_CHECK(!getAqueous(props, 2, 0).has_value());
+    BOOST_CHECK(!getAqueous(props, 2, 1).has_value());
+    BOOST_CHECK_CLOSE(*getAqueous(props, 2, 2), 0.3, tolerance);
+
+    // The coefficients are stored as given, and an empty record gives zeros.
+    const auto check_table = [tolerance](const EzrokhiTable& table,
+                                         const std::string& name,
+                                         const std::array<double, 3>& expected) {
+        BOOST_TEST_CONTEXT(name)
+        {
+            BOOST_CHECK_CLOSE(table.getC0(name), expected[0], tolerance);
+            BOOST_CHECK_CLOSE(table.getC1(name), expected[1], tolerance);
+            BOOST_CHECK_CLOSE(table.getC2(name), expected[2], tolerance);
+        }
+    };
+
+    BOOST_REQUIRE_EQUAL(props.density_coefficients.size(), 2U);
+    BOOST_CHECK_EQUAL(props.density_coefficients[0].size(), 3U);
+    check_table(props.density_coefficients[0], "N2", {1, 2, 3});
+    check_table(props.density_coefficients[0], "H2O", {4, 5, 6});
+    check_table(props.density_coefficients[0], "H2S", {7, 8, 9});
+    for (const auto* name : {"N2", "H2O", "H2S"}) {
+        check_table(props.density_coefficients[1], name, {0, 0, 0});
+    }
+
+    // Missing trailing and defaulted coefficients are zero.
+    BOOST_REQUIRE_EQUAL(props.viscosity_coefficients.size(), 2U);
+    check_table(props.viscosity_coefficients[0], "N2", {0.1, 0.2, 0.3});
+    check_table(props.viscosity_coefficients[0], "H2O", {0, 0.5, 0});
+    check_table(props.viscosity_coefficients[0], "H2S", {0, 0, 0});
+    for (const auto* name : {"N2", "H2O", "H2S"}) {
+        check_table(props.viscosity_coefficients[1], name, {0, 0, 0});
+    }
+}
+
+BOOST_AUTO_TEST_CASE(GasWatInputErrors)
+{
+    // H2O must be a component.
+    {
+        const Deck deck = createGasWatDeck("", "'C1' 'CO2' 'N2' /", "");
+        const Runspec runspec{deck};
+        const auto construct = [&]() { CompositionalConfig config{deck, runspec}; };
+        BOOST_CHECK_THROW(construct(), std::logic_error);
+    }
+
+    // At most one coefficient per component pair.
+    {
+        const Deck deck = createGasWatDeck("", "'C1' 'CO2' 'H2O' /", "BICAQ2\n 1 2 3 4 /\n");
+        const Runspec runspec{deck};
+        const auto construct = [&]() { CompositionalConfig config{deck, runspec}; };
+        BOOST_CHECK_THROW(construct(), OpmInputError);
+    }
+
+    // At most three Ezrokhi coefficients per component.
+    {
+        const Deck deck = createGasWatDeck("", "'C1' 'CO2' 'H2O' /",
+                                           "DENAQA\n 10*1 /\n/\n");
+        const Runspec runspec{deck};
+        const auto construct = [&]() { CompositionalConfig config{deck, runspec}; };
+        BOOST_CHECK_THROW(construct(), OpmInputError);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(GasWatOverridesEquationOfState)
+{
+    // Any other equation of state, or the PRCORR variant, is replaced by the
+    // Soreide-Whitson variant of Peng-Robinson, with a warning.
+    for (const auto* props_extra : {"EOSS\nSRK /\n", "PRCORR\n"}) {
+        BOOST_TEST_CONTEXT(props_extra)
+        {
+            const Deck deck = createGasWatDeck("", "'C1' 'CO2' 'H2O' /", props_extra);
+            const Runspec runspec{deck};
+
+            std::ostringstream warnings;
+            OpmLog::addBackend("STREAM",
+                               std::make_shared<StreamLog>(warnings, Log::MessageType::Warning));
+            const CompositionalConfig comp_config{deck, runspec};
+            OpmLog::removeBackend("STREAM");
+
+            using EOSType = CompositionalConfig::EOSType;
+            BOOST_CHECK(comp_config.eosType(0) == EOSType::PRSW);
+            BOOST_CHECK(comp_config.eosType(1) == EOSType::PRSW);
+            BOOST_CHECK(comp_config.eosTypeSurf(0) == EOSType::PRSW);
+            BOOST_CHECK(warnings.str().find("Soreide-Whitson") != std::string::npos);
+        }
+    }
+
+    // Peng-Robinson, given or defaulted, is replaced without a warning.
+    {
+        const Deck deck = createGasWatDeck("", "'C1' 'CO2' 'H2O' /", "");
+        const Runspec runspec{deck};
+
+        std::ostringstream warnings;
+        OpmLog::addBackend("STREAM",
+                           std::make_shared<StreamLog>(warnings, Log::MessageType::Warning));
+        const CompositionalConfig comp_config{deck, runspec};
+        OpmLog::removeBackend("STREAM");
+
+        BOOST_CHECK(warnings.str().find("Soreide-Whitson") == std::string::npos);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(GasWatInStorageRunIsBlackOil)
+{
+    // CO2STORE with GASWAT is the black-oil gas-water storage model.
+    const Deck deck = createGasWatDeck("CO2STORE\n", "'CO2' 'H2O' 'NACL' /", "");
+    const Runspec runspec{deck};
+    const CompositionalConfig comp_config{deck, runspec};
+
+    BOOST_CHECK(!runspec.gasWat());
+    BOOST_CHECK(!comp_config.gasWat());
+    BOOST_CHECK(runspec.phases().active(Phase::GAS));
+    BOOST_CHECK(runspec.phases().active(Phase::WATER));
+}
+
+BOOST_AUTO_TEST_CASE(GasWatKeywordsWithoutGasWat)
+{
+    // A compositional run without GASWAT reports the aqueous keywords as
+    // ignored.
+    const Deck deck = createFactliDeck("", "AQCOEF\n 0.45 /\nSALINITY\n 1 /\n");
+    const Runspec runspec{deck};
+
+    std::ostringstream warnings;
+    OpmLog::addBackend("STREAM",
+                       std::make_shared<StreamLog>(warnings, Log::MessageType::Warning));
+    const CompositionalConfig comp_config{deck, runspec};
+    OpmLog::removeBackend("STREAM");
+
+    BOOST_CHECK(!runspec.gasWat());
+    BOOST_CHECK(!comp_config.gasWat());
+    BOOST_CHECK_THROW(comp_config.gasWatProps(), std::logic_error);
+
+    const auto reported = warnings.str();
+    BOOST_CHECK(reported.find("AQCOEF") != std::string::npos);
+    BOOST_CHECK(reported.find("SALINITY") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(GasWatEzrokhiTablesNotReadAsCo2Store)
+{
+    // The Ezrokhi tables of a CO2STORE run need CNAMES with CO2, H2O and NACL;
+    // those of a compositional GASWAT run belong to CompositionalConfig.
+    const Deck deck = createGasWatDeck("", "'C1' 'CO2' 'H2O' /", "DENAQA\n/\n/\n");
+    const Co2StoreConfig co2_config{deck};
+
+    BOOST_CHECK(co2_config.getDenaqaTables().empty());
 }
 
 }

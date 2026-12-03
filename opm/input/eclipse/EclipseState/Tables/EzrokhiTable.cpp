@@ -22,18 +22,26 @@
 #include <opm/input/eclipse/Deck/DeckRecord.hpp>
 
 #include <cassert>
+#include <cstddef>
 
 namespace Opm {
 
     void EzrokhiTable::init(const DeckRecord& record, const std::string& cname, const int icomp)
     {
-        // DATA is a flattened (ncomps, 3) table
-        const double c0 = record.getItem("DATA").getSIDouble(3 * icomp);
-        const double c1 = record.getItem("DATA").getSIDouble(3 * icomp + 1);
-        const double c2 = record.getItem("DATA").getSIDouble(3 * icomp + 2);
+        // DATA is a flattened (ncomps, 3) table.  Coefficients the record
+        // does not reach, or that are defaulted, are zero.
+        const auto& item = record.getItem("DATA");
+        const auto coefficient = [&item](const std::size_t i) {
+            return ((i < item.data_size()) && !item.defaultApplied(i))
+                ? item.getSIDouble(i) : 0.0;
+        };
+        const auto first = 3 * static_cast<std::size_t>(icomp);
 
         // Store
-        this->data.emplace(std::piecewise_construct, std::forward_as_tuple(cname), std::forward_as_tuple(c0, c1, c2));
+        this->data.emplace(std::piecewise_construct, std::forward_as_tuple(cname),
+                           std::forward_as_tuple(coefficient(first),
+                                                 coefficient(first + 1),
+                                                 coefficient(first + 2)));
     }
 
 double EzrokhiTable::getC0(const std::string& name) const

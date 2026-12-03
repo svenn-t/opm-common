@@ -61,6 +61,9 @@ public:
 
     static EzrokhiTable serializationTestObject();
 
+    //! \brief Add the coefficients c0, c1 and c2 of component \p cname, the
+    //!        entries 3*icomp to 3*icomp+2 of the record's DATA.  Entries the
+    //!        record does not reach, or that are defaulted, are zero.
     void init(const DeckRecord& record, const std::string& cname, const int icomp);
     std::size_t size() const;
     bool empty() const;
