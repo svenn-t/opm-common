@@ -163,6 +163,9 @@ public:
     /// fails, trace the envelope from a lower dew point or a bubble point.
     /// Return the lower point only for a pure fluid or when a bubble point
     /// establishes the other boundary of the connected vapour/liquid envelope.
+    /// With the GASWAT input, water condenses from the gas as the pressure
+    /// rises, so the gas is single-phase below its dew point, and only the
+    /// lower dew point is searched.
     /// On failure, \p press and \p liquid are both unchanged.
     /// \return whether the calculation converged
     [[nodiscard]] static bool dewPressure(const CompVec& vapor,
@@ -193,6 +196,11 @@ private:
                              Scalar& press,
                              CompVec& liquid)
     {
+        if (FluidSystem::isGasWat()) {
+            return solve_(z, temp, eosRegionIdx, Mode::DewLower, press, liquid)
+                == Outcome::Converged;
+        }
+
         if (solve_(z, temp, eosRegionIdx, Mode::DewUpper, press, liquid)
             == Outcome::Converged) {
             return true;
@@ -288,6 +296,29 @@ private:
     // once |d| exceeds the tolerance. Callers assemble z in floating point,
     // from a flash or from a restart file's single-precision mole fractions,
     // so it need not sum exactly.
+    /*!
+     * \brief Whether an incipient phase fits the slot it is evaluated in.
+     *
+     * With the GASWAT input the liquid slot holds the aqueous phase, with its
+     * own interaction coefficients: an incipient liquid must be mostly H2O,
+     * and an incipient vapour must not be.  Otherwise the phase is a gas on the
+     * aqueous equation of state, or the reverse, and its stationary point is
+     * not a phase boundary.
+     */
+    static bool incipientFitsSlot_(const CompVec& incipient, const bool incipientIsVapour)
+    {
+        if (!FluidSystem::isGasWat()) {
+            return true;
+        }
+        Scalar water = 0.0;
+        for (int c = 0; c < numComponents; ++c) {
+            if (FluidSystem::isWaterComponent(c)) {
+                water += incipient[c];
+            }
+        }
+        return incipientIsVapour ? !(water > 0.5) : water > 0.5;
+    }
+
     static CompVec normalized_(const CompVec& z)
     {
         const Scalar sum = std::accumulate(z.begin(), z.end(), Scalar{0});
@@ -866,6 +897,9 @@ private:
                 return false;
             }
             const bool bubble = direction > 0.0;
+            if (!incipientFitsSlot_(Y, /*incipientIsVapour=*/bubble)) {
+                return false;
+            }
             const unsigned knownPhase = bubble ? oilPhaseIdx : gasPhaseIdx;
             const unsigned trialPhase = bubble ? gasPhaseIdx : oilPhaseIdx;
             fs.setPressure(oilPhaseIdx, p);
@@ -1396,7 +1430,8 @@ private:
                 const bool directionMatches = std::abs(direction) < directionTolerance_
                     ? rootsDistinct : (bubble == (direction > 0.0));
                 if ((distance > distinctCompositionDistance_ || rootsDistinct)
-                    && directionMatches) {
+                    && directionMatches
+                    && incipientFitsSlot_(incipient, /*incipientIsVapour=*/bubble)) {
                     const auto stability =
                         knownPhaseStability_(fs, z, knownPhaseIdx,
                                              candidateWilsonK, bubble, eosRegionIdx);
