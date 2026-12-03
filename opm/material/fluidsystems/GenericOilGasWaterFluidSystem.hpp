@@ -33,6 +33,7 @@
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
 
 #include <opm/material/Constants.hpp>
+#include <opm/material/components/SimpleHuDuanH2O.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
 #include <opm/material/fluidsystems/blackoilpvt/WaterPvtMultiplexer.hpp>
 #include <opm/material/fluidsystems/BaseFluidSystem.hpp>
@@ -212,6 +213,7 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         using CubicEOS = Opm::CubicEOS<Scalar, GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>>;
         using WaterPvt = WaterPvtMultiplexer<Scalar>;
         using EOSType = CompositionalConfig::EOSType;
+        using H2O = SimpleHuDuanH2O<Scalar>; // for DENAQA and VISCAQA
 
         using ComponentParam = CompositionalComponentParam<Scalar>;
 
@@ -291,13 +293,18 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          * so call it after addComponent() and setInteractionCoefficients().
          * The equation of state is set with setEosType().
          *
+         * \throw std::logic_error if the fluid system has a water phase
          * \throw std::invalid_argument if the water component is not one of
-         *        the components, or a BICAQ vector is neither empty nor of size
-         *        numComponents * (numComponents - 1) / 2
+         *        the components, a BICAQ vector is neither empty nor of size
+         *        numComponents * (numComponents - 1) / 2, or there is more than
+         *        one DENAQA or VISCAQA table
          * \throw std::runtime_error as aqueousInteractionCoefficient() describes
          */
         static void setGasWat(const CompositionalConfig::GasWatProps& props)
         {
+            if constexpr (enableWater) {
+                throw std::logic_error(gasWatWithWaterPhaseMessage_);
+            }
             if (!isConsistent()) {
                 throw std::logic_error("The GASWAT input can only be set once all "
                                        "components are added.");
@@ -319,8 +326,18 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                 }
             }
 
+            if (props.density_coefficients.size() > 1 || props.viscosity_coefficients.size() > 1) {
+                throw std::invalid_argument("A fluid system set up without a deck has one "
+                                            "EOS region, so at most one DENAQA and one "
+                                            "VISCAQA table.");
+            }
+
             auto& region = eos_regions_.front();
             region.aqueous_interactions = aqueousInteractions_(props, region, /*eosRegionIdx=*/0);
+            region.aqueous_density_coefficients =
+                ezrokhiCoefficients_(props.density_coefficients, region, props.water_component, 0);
+            region.aqueous_viscosity_coefficients =
+                ezrokhiCoefficients_(props.viscosity_coefficients, region, props.water_component, 0);
             water_component_ = props.water_component;
             water_alpha_coefficients_ = waterAlphaCoefficients_(props);
         }
@@ -378,16 +395,27 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                     .interaction_coefficients = std::move(params.interaction_coefficients),
                     .eos_type = comp_config.eosType(region),
                     .aqueous_interactions = {},
+                    .aqueous_density_coefficients = {},
+                    .aqueous_viscosity_coefficients = {},
                 });
             }
 
             int water_component = -1;
             std::array<Scalar, 3> water_alpha_coefficients{};
             if (comp_config.gasWat()) {
+                if constexpr (enableWater) {
+                    throw std::runtime_error(gasWatWithWaterPhaseMessage_);
+                }
                 const auto& props = comp_config.gasWatProps();
                 for (std::size_t region = 0; region < eos_regions.size(); ++region) {
                     auto& eos_region = eos_regions[region];
                     eos_region.aqueous_interactions = aqueousInteractions_(props, eos_region, region);
+                    eos_region.aqueous_density_coefficients =
+                        ezrokhiCoefficients_(props.density_coefficients, eos_region,
+                                             props.water_component, region);
+                    eos_region.aqueous_viscosity_coefficients =
+                        ezrokhiCoefficients_(props.viscosity_coefficients, eos_region,
+                                             props.water_component, region);
                 }
                 water_component = props.water_component;
                 water_alpha_coefficients = waterAlphaCoefficients_(props);
@@ -605,6 +633,17 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             return coefficients[index];
         }
 
+        /*!
+         * \brief Whether the fluid system has the GASWAT input.
+         *
+         * The liquid phase of the equation of state, oilPhaseIdx, is then the
+         * aqueous phase, and H2O is one of the components.
+         */
+        static bool isGasWat()
+        {
+            return water_component_ >= 0;
+        }
+
         //! \copydoc BaseFluidSystem::isWaterComponent
         static bool isWaterComponent(unsigned compIdx)
         {
@@ -703,6 +742,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                                                         "w"};  // aqueous phase
 
                 assert(phaseIdx < numPhases);
+                // With GASWAT, the liquid phase of the equation of state is aqueous.
+                if (isGasWat() && phaseIdx == oilPhaseIdx) {
+                    return name[waterPhaseIdx];
+                }
                 return name[phaseIdx];
         }
 
@@ -717,6 +760,14 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
 
         /*!
          * \copydoc BaseFluidSystem::density
+         *
+         * With the GASWAT input and DENAQA, the density of the aqueous phase
+         * follows Ezrokhi's method,
+         * \f[ \rho = \rho_0(p, T)\, 10^{\sum_i (c_{0,i} + c_{1,i} T + c_{2,i} T^2) w_i}, \f]
+         * where \f$\rho_0\f$ is the density of pure water, \f$T\f$ is in
+         * degrees Celsius, and \f$w_i\f$ is the mass fraction of component
+         * \f$i\f$, summed over the components other than H2O.  Otherwise, it
+         * is the density of the equation of state.
          */
         template <class FluidState, class LhsEval = typename FluidState::ValueType, class ParamCacheEval = LhsEval>
         static LhsEval density(const FluidState& fluidState,
@@ -725,6 +776,14 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         {
             assert(isConsistent());
             assert(phaseIdx < numPhases);
+
+            if (phaseIdx == oilPhaseIdx) {
+                const auto& coefficients =
+                    regionAqueousDensityCoefficients_(paramCache.eosRegionIndex());
+                if (!coefficients.empty()) {
+                    return ezrokhiDensity_<LhsEval>(fluidState, coefficients);
+                }
+            }
 
             if (phaseIdx == oilPhaseIdx || phaseIdx == gasPhaseIdx) {
                 // Density uses the translated volume; fugacity coefficients
@@ -744,7 +803,14 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             return {};
         }
 
-        //! \copydoc BaseFluidSystem::viscosity
+        /*!
+         * \copydoc BaseFluidSystem::viscosity
+         *
+         * With the GASWAT input and VISCAQA, the viscosity of the aqueous
+         * phase follows Ezrokhi's method as described at density(), with the
+         * viscosity of pure water.  Otherwise, it is the Lorentz-Bray-Clark
+         * viscosity.
+         */
         template <class FluidState, class LhsEval = typename FluidState::ValueType, class ParamCacheEval = LhsEval>
         static LhsEval viscosity(const FluidState& fluidState,
                                  const ParameterCache<ParamCacheEval>& paramCache,
@@ -752,6 +818,17 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         {
             assert(isConsistent());
             assert(phaseIdx < numPhases);
+
+            if (phaseIdx == oilPhaseIdx) {
+                const auto& coefficients =
+                    regionAqueousViscosityCoefficients_(paramCache.eosRegionIndex());
+                if (!coefficients.empty()) {
+                    const LhsEval p = decay<LhsEval>(fluidState.pressure(phaseIdx));
+                    const LhsEval T = decay<LhsEval>(fluidState.temperature(phaseIdx));
+                    return H2O::liquidViscosity(T, p, /*extrapolate=*/true)
+                        * ezrokhiFactor_<LhsEval>(fluidState, phaseIdx, coefficients);
+                }
+            }
 
             if (phaseIdx == oilPhaseIdx || phaseIdx == gasPhaseIdx) {
                 // LBC is a reduced-density correlation, so use the physical
@@ -767,6 +844,35 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                 const LhsEval& T = decay<LhsEval>(fluidState.temperature(phaseIdx));
                 return waterPvt_->viscosity(paramCache.pvtRegionIndex(), T, p, LhsEval(0.0), LhsEval(0.0));
             }
+        }
+
+        /*!
+         * \brief The molar volume [m^3/mol] of a phase of the equation of
+         *        state that agrees with density().
+         *
+         * It is the volume-shifted molar volume of the equation of state, or,
+         * for an aqueous phase with Ezrokhi density, the average molar mass
+         * over that density.
+         *
+         * \param phaseIdx oilPhaseIdx or gasPhaseIdx
+         */
+        template <class FluidState, class LhsEval = typename FluidState::ValueType, class ParamCacheEval = LhsEval>
+        static LhsEval phaseMolarVolume(const FluidState& fluidState,
+                                        const ParameterCache<ParamCacheEval>& paramCache,
+                                        unsigned phaseIdx)
+        {
+            assert(isConsistent());
+            assert(phaseIdx == oilPhaseIdx || phaseIdx == gasPhaseIdx);
+
+            if (phaseIdx == oilPhaseIdx) {
+                const auto& coefficients =
+                    regionAqueousDensityCoefficients_(paramCache.eosRegionIndex());
+                if (!coefficients.empty()) {
+                    return decay<LhsEval>(fluidState.averageMolarMass(phaseIdx))
+                        / ezrokhiDensity_<LhsEval>(fluidState, coefficients);
+                }
+            }
+            return decay<LhsEval>(paramCache.correctedMolarVolume(phaseIdx));
         }
 
         /*!
@@ -950,7 +1056,86 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             std::vector<Scalar> interaction_coefficients;
             EOSType eos_type = EOSType::PR;
             std::vector<AqueousInteraction> aqueous_interactions;
+            std::vector<std::array<Scalar, 3>> aqueous_density_coefficients;
+            std::vector<std::array<Scalar, 3>> aqueous_viscosity_coefficients;
         };
+
+        static constexpr const char* gasWatWithWaterPhaseMessage_ =
+            "The GASWAT option makes water a component of the equation of state, "
+            "so it needs a fluid system without a separate water phase.";
+
+        static const std::vector<std::array<Scalar, 3>>&
+        regionAqueousDensityCoefficients_(const unsigned eosRegionIdx)
+        {
+            checkEosRegion_(eosRegionIdx);
+            return eos_regions_[eosRegionIdx].aqueous_density_coefficients;
+        }
+
+        static const std::vector<std::array<Scalar, 3>>&
+        regionAqueousViscosityCoefficients_(const unsigned eosRegionIdx)
+        {
+            checkEosRegion_(eosRegionIdx);
+            return eos_regions_[eosRegionIdx].aqueous_viscosity_coefficients;
+        }
+
+        // The Ezrokhi coefficients of the components of an EOS region from the
+        // DENAQA or VISCAQA table of that region; empty without the keyword.
+        static std::vector<std::array<Scalar, 3>>
+        ezrokhiCoefficients_(const std::vector<EzrokhiTable>& tables,
+                             const EosRegion& region,
+                             const int water_component,
+                             const std::size_t eosRegionIdx)
+        {
+            if (tables.empty()) {
+                return {};
+            }
+
+            const auto& table = tables[eosRegionIdx];
+            std::vector<std::array<Scalar, 3>> coefficients(region.components.size(),
+                                                            std::array<Scalar, 3>{});
+            for (std::size_t c = 0; c < region.components.size(); ++c) {
+                // Ezrokhi's correction sums over the dissolved components only.
+                if (static_cast<int>(c) == water_component) {
+                    continue;
+                }
+                const auto& name = region.components[c].name;
+                coefficients[c] = {static_cast<Scalar>(table.getC0(name)),
+                                   static_cast<Scalar>(table.getC1(name)),
+                                   static_cast<Scalar>(table.getC2(name))};
+            }
+            return coefficients;
+        }
+
+        // 10 to the power sum_i (c0_i + c1_i T + c2_i T^2) w_i, with T in
+        // degrees Celsius and w_i the mass fraction of component i in the phase.
+        template <class LhsEval, class FluidState>
+        static LhsEval ezrokhiFactor_(const FluidState& fluidState,
+                                      const unsigned phaseIdx,
+                                      const std::vector<std::array<Scalar, 3>>& coefficients)
+        {
+            using std::exp;
+
+            const LhsEval T = decay<LhsEval>(fluidState.temperature(phaseIdx)) - 273.15;
+            const LhsEval M = decay<LhsEval>(fluidState.averageMolarMass(phaseIdx));
+            LhsEval exponent = 0.0;
+            for (unsigned c = 0; c < numComponents; ++c) {
+                const auto& [c0, c1, c2] = coefficients[c];
+                const LhsEval w = decay<LhsEval>(fluidState.moleFraction(phaseIdx, c))
+                    * molarMass(c) / M;
+                exponent += (T * (c1 + T * c2) + c0) * w;
+            }
+            return exp(std::log(10.0) * exponent);
+        }
+
+        template <class LhsEval, class FluidState>
+        static LhsEval ezrokhiDensity_(const FluidState& fluidState,
+                                       const std::vector<std::array<Scalar, 3>>& coefficients)
+        {
+            const LhsEval p = decay<LhsEval>(fluidState.pressure(oilPhaseIdx));
+            const LhsEval T = decay<LhsEval>(fluidState.temperature(oilPhaseIdx));
+            return H2O::liquidDensity(T, p, /*extrapolate=*/true)
+                * ezrokhiFactor_<LhsEval>(fluidState, oilPhaseIdx, coefficients);
+        }
 
         static std::array<Scalar, 3>
         waterAlphaCoefficients_(const CompositionalConfig::GasWatProps& props)
