@@ -45,6 +45,7 @@
 #include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/densead/Math.hpp>
 #include <opm/material/fluidstates/CompositionalFluidState.hpp>
+#include <opm/material/fluidsystems/Co2BrineFluidSystem.hh>
 #include <opm/material/fluidsystems/GenericOilGasWaterFluidSystem.hpp>
 
 #include <array>
@@ -351,4 +352,24 @@ BOOST_AUTO_TEST_CASE(EzrokhiCoefficientsFromDeck)
                       H2O::liquidViscosity(temperature, pressure, true)
                           * ezrokhiFactor(viscosityCoefficients),
                       tolerance);
+}
+
+BOOST_AUTO_TEST_CASE(PhaseMolarVolumeDefault)
+{
+    // A fluid system without its own phaseMolarVolume() uses the molar volume
+    // of the equation of state.
+    using Co2Brine = Opm::Co2BrineFluidSystem<double>;
+    Opm::CompositionalFluidState<double, Co2Brine> fs;
+    fs.setTemperature(temperature);
+    for (const unsigned phaseIdx : {Co2Brine::oilPhaseIdx, Co2Brine::gasPhaseIdx}) {
+        fs.setPressure(phaseIdx, pressure);
+        fs.setMoleFraction(phaseIdx, 0, 0.5);
+        fs.setMoleFraction(phaseIdx, 1, 0.5);
+    }
+    Co2Brine::ParameterCache<double> paramCache(/*eosRegionIdx=*/0);
+    for (const unsigned phaseIdx : {Co2Brine::oilPhaseIdx, Co2Brine::gasPhaseIdx}) {
+        paramCache.updatePhase(fs, phaseIdx);
+        BOOST_CHECK_EQUAL(Co2Brine::phaseMolarVolume(fs, paramCache, phaseIdx),
+                          paramCache.correctedMolarVolume(phaseIdx));
+    }
 }

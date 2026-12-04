@@ -28,6 +28,7 @@
 #define OPM_BASE_FLUID_SYSTEM_HPP
 
 #include <opm/common/utility/DemangledType.hpp>
+#include <opm/material/common/MathToolbox.hpp>
 
 #include <array>
 #include <cstddef>
@@ -250,6 +251,24 @@ public:
      */
     static void init()
     { }
+
+    /*!
+     * \brief The molar volume [m^3/mol] of a phase of a cubic equation of
+     *        state that agrees with density().
+     *
+     * By default it is the volume-shifted molar volume of the equation of
+     * state from the parameter cache.
+     *
+     * \copydoc Doxygen::fluidSystemBaseParams
+     * \copydoc Doxygen::phaseIdxParam
+     */
+    template <class FluidState, class LhsEval = typename FluidState::ValueType, class ParamCache>
+    static LhsEval phaseMolarVolume(const FluidState& /*fluidState*/,
+                                    const ParamCache& paramCache,
+                                    unsigned phaseIdx)
+    {
+        return decay<LhsEval>(paramCache.correctedMolarVolume(phaseIdx));
+    }
 
     /*!
      * \brief Calculate the density [kg/m^3] of a fluid phase

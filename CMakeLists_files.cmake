@@ -613,6 +613,7 @@ list(APPEND TEST_SOURCE_FILES
   tests/test_WindowedArray.cpp
   tests/material/test_2dtables.cpp
   tests/material/test_eclmateriallawmanager.cpp
+  tests/material/test_gaswat_law.cpp
   tests/material/test_hysteresis.cpp
   tests/material/test_spline.cpp
   tests/ml/test_ml_model.cpp
@@ -1482,6 +1483,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/fluidmatrixinteractions/EclTwoPhaseMaterialParams.hpp
   opm/material/fluidmatrixinteractions/EffToAbsLaw.hpp
   opm/material/fluidmatrixinteractions/EffToAbsLawParams.hpp
+  opm/material/fluidmatrixinteractions/GasWatLaw.hpp
   opm/material/fluidmatrixinteractions/LinearMaterial.hpp
   opm/material/fluidmatrixinteractions/LinearMaterialParams.hpp
   opm/material/fluidmatrixinteractions/MaterialTraits.hpp
